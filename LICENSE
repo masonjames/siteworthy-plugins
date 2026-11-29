@@ -1,0 +1,9 @@
+Copyright (c) 2026 Mason James. All rights reserved.
+
+This repository and everything in it, including the Siteworthy plugins under
+plugins/, is proprietary. No license is granted to use, copy, modify, merge,
+publish, distribute, sublicense or sell any part of it, except by prior written
+permission from the copyright holder.
+
+Third-party code under vendor/ remains under its own licenses, which are kept
+with that code.

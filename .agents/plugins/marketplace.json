@@ -1,0 +1,12 @@
+{
+  "name": "siteworthy-agents",
+  "interface": { "displayName": "Siteworthy" },
+  "plugins": [
+    {
+      "name": "siteworthy",
+      "source": { "source": "local", "path": "./siteworthy" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "siteworthy-console",
+  "version": "0.1.0",
+  "description": "The Siteworthy care console in Claude Code: /siteworthy toggles a read-only pane of care expectations, the selected operation and snapshot freshness, drawn from the siteworthy plugin's server. Needs function hooks (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1).",
+  "author": {
+    "name": "Mason James"
+  },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "symbols": {
+      "type": "string",
+      "title": "Symbols",
+      "description": "How states are drawn: unicode glyph and word, ascii mark and word, or the word alone (for screen readers).",
+      "options": [
+        "unicode",
+        "ascii",
+        "words"
+      ],
+      "default": "unicode"
+    }
+  }
+}

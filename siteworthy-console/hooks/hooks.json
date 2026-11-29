@@ -1,0 +1,4 @@
+{
+  "description": "Siteworthy care console: /siteworthy toggles a pane drawn from the siteworthy server's read tools",
+  "modules": ["./register.tsx"]
+}

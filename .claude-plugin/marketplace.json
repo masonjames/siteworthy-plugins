@@ -1,0 +1,22 @@
+{
+  "name": "siteworthy-claude",
+  "owner": {
+    "name": "Mason James"
+  },
+  "metadata": {
+    "description": "Siteworthy plugins",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "siteworthy",
+      "source": "./siteworthy",
+      "description": "Read-only Siteworthy operator evidence"
+    },
+    {
+      "name": "siteworthy-console",
+      "source": "./siteworthy-console",
+      "description": "Read-only care console pane drawn from the siteworthy plugin's server (a mod; needs function hooks)"
+    }
+  ]
+}

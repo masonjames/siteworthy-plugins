@@ -1,0 +1,13 @@
+{
+  "name": "siteworthy",
+  "version": "0.1.0",
+  "description": "Read-only saved inventory, care expectations and selected operation evidence over SSH.",
+  "author": { "name": "Mason James" },
+  "hooks": "./claude/hooks.json",
+  "mcpServers": {
+    "siteworthy": {
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-mcp"]
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "siteworthy",
+  "version": "0.1.0",
+  "description": "Read-only Siteworthy console: a server's care, restore tests, updates and receipts.",
+  "author": { "name": "Mason James" },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Siteworthy",
+        "shortDescription": "Read-only console for a Siteworthy server",
+        "longDescription": "See what needs you on a Siteworthy server: care checks, restore tests, updates waiting, the server and its receipts. Read-only.",
+        "developerName": "Mason James",
+        "category": "Developer Tools",
+        "capabilities": ["Interactive", "Read"],
+        "defaultPrompt": ["Open the Siteworthy console."],
+        "composerIcon": "./assets/icon.svg",
+        "logo": "./assets/icon.svg",
+        "logoDark": "./assets/icon-dark.svg"
+      }
+    }
+  }
+}

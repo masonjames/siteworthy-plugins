@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+LC_ALL=C
+export LC_ALL
+
+fail() {
+    printf 'siteworthy-mcp: %s\n' "$1" >&2
+    exit 2
+}
+
+# Resolve the invocation before leaving its directory, including relative links.
+case $0 in
+    /*) script=$0 ;;
+    */*) script=$(/bin/pwd -P)/$0 ;;
+    *) fail 'run the launcher by its path' ;;
+esac
+cd / 2>/dev/null || fail 'cannot change to /'
+links=0
+while [ -L "$script" ]; do
+    links=$((links + 1))
+    [ "$links" -le 40 ] || fail 'cannot resolve launcher link'
+    link=$(/usr/bin/readlink "$script" 2>/dev/null) || fail 'cannot resolve launcher link'
+    case $link in
+        /*) script=$link ;;
+        *) script=${script%/*}/$link ;;
+    esac
+done
+root=$(cd -P "${script%/*}/.." 2>/dev/null && pwd -P) || fail 'cannot find plugin root'
+PATH='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+export PATH
+command -v python3 >/dev/null 2>&1 || fail 'python3 is required'
+
+exec python3 -I "$root/claude/summary.py" "$@"

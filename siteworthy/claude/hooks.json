@@ -1,0 +1,28 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; export PATH; exec sh \"${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-mcp\" --summary'",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "mcp__plugin_siteworthy_siteworthy__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; export PATH; command -v python3 >/dev/null 2>&1 || { echo \"Siteworthy policy: python3 is required\" >&2; exit 2; }; exec python3 -I \"${CLAUDE_PLUGIN_ROOT}/claude/pretooluse_allowlist.py\"'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

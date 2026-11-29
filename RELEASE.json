@@ -1,0 +1,13 @@
+{
+  "sequence": 17,
+  "source_repository": "masonjames/siteworthy",
+  "source_commit": "ddbc10c7e28b7ffbf0a292b44ba23af1a4b7d704",
+  "plugin_version": "0.1.0",
+  "left_out": [
+    "siteworthy/app/tests/",
+    "siteworthy/claude/tests/",
+    "siteworthy/evals/",
+    "siteworthy-console/tests/"
+  ],
+  "manifest_sha256": "8b5940c6c99ec1d157a29dba5e69e6506e7356e5dd4806242ca1d07ea782da5b"
+}
