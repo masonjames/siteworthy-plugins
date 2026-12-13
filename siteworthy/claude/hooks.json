@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; export PATH; exec sh \"${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-mcp\" --summary'",
+            "command": "sh -c 'PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; export PATH; exec sh \"${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-mcp\" --start'",
             "timeout": 15
           }
         ]

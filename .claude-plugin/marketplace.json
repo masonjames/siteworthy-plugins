@@ -4,14 +4,14 @@
     "name": "Mason James"
   },
   "metadata": {
-    "description": "Siteworthy plugins",
-    "version": "0.1.0"
+    "description": "Siteworthy: scan and care for your sites from your AI. The free public scan is planned.",
+    "version": "0.21.0"
   },
   "plugins": [
     {
       "name": "siteworthy",
       "source": "./siteworthy",
-      "description": "Read-only Siteworthy operator evidence"
+      "description": "Siteworthy: scan and care for your sites from your AI. The free security scan with PageSpeed results is planned. In the beta, invited teams can read saved WordPress hosting inventory. Where site care is configured, check records of backups and updates."
     },
     {
       "name": "siteworthy-console",

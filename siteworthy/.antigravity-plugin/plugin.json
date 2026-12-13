@@ -1,0 +1,26 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "siteworthy",
+  "displayName": "Siteworthy",
+  "version": "0.21.0",
+  "description": "Siteworthy: scan and care for your sites from your AI. The free security scan with PageSpeed results is planned. In the beta, invited teams can read saved WordPress hosting inventory. Where site care is configured, check records of backups and updates.",
+  "logo": "assets/icon.svg",
+  "suggestedPrompts": [
+    "Open the Siteworthy console.",
+    "What needs me on this server?",
+    "Are backups and restore checks fresh?"
+  ],
+  "author": {
+    "name": "Mason James"
+  },
+  "repository": "https://github.com/masonjames/siteworthy-plugins",
+  "license": "Proprietary",
+  "keywords": [
+    "siteworthy",
+    "wordpress",
+    "hosting",
+    "monitoring",
+    "backups",
+    "read-only"
+  ]
+}

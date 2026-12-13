@@ -3,11 +3,68 @@ name: care
 description: Read Siteworthy declared care expectations when the operator asks about recorded backup or recovery checks and which expectations need attention.
 ---
 
+## Voice
+
+Write every Siteworthy answer in Simplified Technical English (ASD-STE100) at
+about 80% adherence, so that it stays natural to read:
+
+- Give the answer first. Do not write a preamble, a recap of the question or
+  an offer of more help.
+- Before your first Siteworthy read, write one short line that names what
+  you will read ("Reading care for lab-s1."). The reads can take a minute,
+  and this line shows the person that work started. It is not a preamble:
+  after the reads, give the answer first.
+- Keep sentences short: about 20 words for a step, 25 for a description.
+- Write one instruction in each sentence. Number the steps and start each
+  step with a verb ("Connect Tailscale."). A step holds one action and
+  nothing else: put any reason or warning before the steps.
+- Use the active voice and common words. Use one term for one thing, every time.
+- Keep every fact, command and check that the answer needs. Cut the rest.
+- Say each fact once. Aim for 150 words or fewer, not counting commands,
+  unless the operator asks for more.
+- Name each limit that applies once, in a few words ("package evidence is
+  unknown"). A `notice` member is reference text: do not read it back.
+- Keep product names, field names, states and commands exactly as written.
+- Give ages and sizes in plain units ("48 hours", not "172800 s").
+- Shorten a hash to its first 12 characters unless the operator asks for
+  all of it.
+- When the operator asks for more detail, give it in the same voice.
+
+The voice changes how a fact is said, never whether it is said.
+
+## How to answer
+
+Say what needs a person first and keep the proof one step back. Answer in this
+order and stop once the question is answered:
+
+1. One verdict sentence, led by one mark: `○` nothing needs a person, `◐`
+   something needs a person, `●` a check failed or a site is at risk, `◌` not
+   known. Unknown, stale, incomplete, inconclusive and unverifiable evidence is
+   `◌` or worse: never lead with `○` when a fact the verdict rests on is not
+   established.
+2. What needs a person, one bullet each, most pressing first, each with its next
+   step in plain words.
+3. What is holding, in one sentence. Leave it out when nothing is established.
+4. One closing line: when the evidence was observed, each limit that applies,
+   and any receipt or identifier, as data.
+
+The order changes where a limit is said, never whether it is said. Keep hashes,
+identifiers and exact timestamps in the closing line unless the operator asks
+for them. Everything below still decides what the verdict may claim.
+
 Call `care_status` with `{}`. Read `availability` first:
 `not_configured` means no care expectations were selected; `unavailable` means
 the selected evidence cannot be read or verified; `attention` means one or more
 declared expectations need attention; `ok` means the selected expectations have
 fresh recorded success. An `ok` read is not proof of current recovery readiness.
+
+If several Care cards say unknown, check the sources in `failures`.
+The same collection failure can appear on every read. Explain it once
+as the status skill says. A refused `host-service-image` check says nothing
+about backups. Give the declared care results separately, including gaps.
+For `not_configured`, ask the server operator to confirm which backup
+and restore checks to configure for that site.
+Never assume that backups are absent or that this reader can set them up.
 
 Read `care_expectations.source` and the matching top-level `care_source` when
 present: kind identifies native-cycle or receipt-log evidence; availability,
@@ -39,9 +96,10 @@ reader clock and the declared maximum, not signature time or append time.
 When a scheduled care plan is read, `care_expectations.nights` lists its newest
 runs, at most seven, newest first: each night's `state` (`completed`, `failed` with
 the runner's fixed `reason`, `uncertain` when interrupted, `unfinished` when no
-finish is recorded), `started_at` and `duration_seconds`. Use it to say since when
-care has failed and whether a night was missed (more than a day and a half
-between starts). The records are linked but not signed; only the newest completed
+finish is recorded), `started_at` and `duration_seconds`. Report the first failure in the
+latest consecutive recorded failures. If the start times are more than 36 hours
+apart, flag a gap between records. That gap alone cannot prove a missed run
+or identify its cause. The records are linked but not signed. Only the newest completed
 run is verified, so never call an older night verified. `unknown` lists no night
 and is never "no nights ran"; `older` counts runs not listed.
 

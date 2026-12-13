@@ -19,10 +19,12 @@ read occurred. Command replies retain the cached summary. A prior actual read
 error remains alongside the limit notice until a successful read clears it;
 discarded evidence never returns on a throttled retry. `/siteworthy care`,
 `/siteworthy operation` and `/siteworthy receipts` open on that view; bare
-`/siteworthy` closes from any view. In the pane: `o` overview, `c` care, `p`
+`/siteworthy` closes from any view. In the terminal pane: `o` overview, `c` care, `p`
 operation, `e` receipts, `r` refresh (or retry), `v` details / caveats, `g` the
-glyph legend, `q` close, `1`–`9` select a row and show its detail. A status
-line (`Siteworthy snapshot freshness ● ok · snapshot 3 h 12 min`) is set from
+glyph legend, `q` close, `1`–`9` select a row and show its detail. The desktop
+pane is the tabs and their cards: it keeps `r` and `q` and offers none of the
+other keys (below). A status
+line (`Siteworthy snapshot freshness ○ ok · snapshot 3 h 12 min`) is set from
 one `inventory_freshness` read at session start, before any pane opens, and
 from the pane's overview reads after that. Session status, including reconnect
 status, explicitly labels snapshot freshness rather than overall care health.
@@ -32,13 +34,20 @@ that first read is still retrying lets it go: the read makes no further call
 and writes nothing, and the status line is next written by an overview read in
 the pane (a pane opened on another view leaves it until one).
 
-It is a mod: it needs function hooks (`CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`)
-and the engine version the fixtures stub in the lock, or a newer one (see below),
-and it needs the `siteworthy` plugin (this
-repository's `plugins/siteworthy`) installed and connected. According to the engine's
-documented behavior, disabled or absent function hooks leave the console module unloaded,
-with the separate `siteworthy` plugin's ten read tools as the fallback. This loader and
-fallback behavior is not tested here.
+When only the containerd comparison was refused, a fresh inventory read
+still reports a collection failure. The terminal overview shows **Partial
+snapshot** with the age, observation time and remaining host facts when
+both current reads agree. Expand the audit details to see the failure on
+each read. A partial snapshot gives no assurance about the running service
+or backup and recovery checks.
+
+The pane is a [Claude Code mod](https://code.claude.com/docs/en/plugins/mods/overview#turn-mods-on-or-off).
+Use the engine version in the fixture lock or a newer one (see below).
+Start a new local `claude` session with both plugins enabled and type
+`/siteworthy`. Mods are enabled by default on supported versions. If the
+pane is missing, check `/plugin` and any managed settings that restrict
+mods. The connected `siteworthy` plugin provides eleven read-only tools
+independently of the pane. The console uses five of them.
 
 Install: `claude plugin install siteworthy-console@siteworthy-claude --scope user`
 after adding this repository's `plugins/` folder as a marketplace. Check:
@@ -54,17 +63,19 @@ has one).
 
 ## What the words mean
 
-Every state is drawn as a mark and a word (`● ok`, `▲ attention`, `■ failed`,
-`○ stale`, `○ missing`, `○ inconclusive`, `○ unverifiable`, `◐ verifying`,
-`◆ uncertain`, `· not selected`, `○ unknown`), so a line reads in monochrome
-and to a screen reader. `symbols` in the plugin's settings picks `unicode`
+Every state is drawn as a mark and a word (`○ ok`, `◐ attention`, `● failed`,
+`◌ stale`, `◌ missing`, `◌ inconclusive`, `◌ unverifiable`, `◐ verifying`,
+`◐ uncertain`, `· not selected`, `◌ unknown`), so a line reads in monochrome
+and to a screen reader. The marks are the load-line's text twins, the same four
+the cards draw and the skills lead a verdict with: `○` holding, `◐` needs you,
+`●` failing, `◌` not known. `symbols` in the plugin's settings picks `unicode`
 (default), `ascii` (`+ ok`, `! attention`, `x failed`, `o stale`, …) or `words`
 (`[ok]`, the word alone). The legend (`g`) explains each.
 
 The rules the drawing keeps, in every view:
 
 - A read whose availability is not `ok` is only ever drawn as that word
-  (`○ unverifiable`, `○ missing`); it never becomes `ok` by being empty, and an
+  (`◌ unverifiable`, `◌ missing`); it never becomes `ok` by being empty, and an
   empty list after a read that did not verify is never "nothing to do".
 - Three stalenesses stay apart: the snapshot (older than 24 h or from the
   future), the reader's own clock (`regressed`, which demotes every
@@ -80,7 +91,9 @@ The rules the drawing keeps, in every view:
   stands), and every header shows its time only under a clock the read calls
   ok.
 - Ages are the server's (seconds in the payload), never this clock's; clock
-  times are shown in UTC with the zone.
+  times are shown in this machine's zone with its name (`Nov 29, 2026, 7:31 PM
+  EST`), or in UTC when the zone cannot be told. The operation view's raw
+  `*_at` members stay in UTC.
 - Every string that came from a payload, whatever its member name, is shown
   through one sanitiser: every control and format character (the Unicode `Cc`
   and `Cf` classes: the bidi controls, the zero-widths and joiners, the soft
@@ -115,7 +128,7 @@ The rules the drawing keeps, in every view:
 - Plugin-update standing is the console's own stricter rule, with no
   plugin-update exit predicate in `status_attention.go`. The server emits null or
   the unchanged `ReadContext` projection (`internal/mcp/server.go:434–457`); the
-  status/approval/reason producers are `internal/pluginupdate/operation.go:112–141`
+  status/approval/reason producers are `internal/pluginupdate/operation.go:147–148`
   and `store.go:215–229`, with outcomes in `check.go:16–20` and reconciliation in
   `engine.go:50–53`. Only a consumed, retained verified result with the passing
   reason reads ok.
@@ -155,6 +168,9 @@ an error for the backoff. Every timestamp comes from the engine's clock. A clien
 clears cached evidence and capability refusals, and reads the open view again.
 The status line says "not read since reconnect" until an inventory-freshness read
 follows, including when the pane is closed; attaching adds no status-only read.
+The session-start status line ends in "/siteworthy opens the console" while no
+pane is open, because a client's command menu may list the plugin's skills
+(`/siteworthy:care` and the rest) before this command (Mason, November 28).
 Late replies from the previous connection cannot restore an old site or hide a
 new capability. The hourly budget and care spacing still apply: an attach inside
 that spacing leaves the view empty with its limit notice, not an old success. The
@@ -193,7 +209,7 @@ the care spacing only if that is still its own.
   (`tests/scenarios.ts`). Each hash is
   over the file's exact bytes. The lock copies are excluded to avoid a circular hash;
   the Go check requires the executable copy to contain only the identical JSON literal.
-- The server name, protocol revision, ten tool names and description digest to the
+- The server name, protocol revision, eleven tool names and description digest to the
   Go server source. `READS` is the five-tool subset drawn by the console.
 - The closed capability set: `console.read`, `context.select` and
   `prompt.submit.context`. All remain read-only and convey no approval authority.
@@ -251,21 +267,29 @@ HTML console draws (`surfaces/console`, `pageFor(tab, reads)`): a row of tabs, t
 model's scope line (the site the reads name, by the administrator's `site_label` when the
 server overview carries one for it, the server, the reader's build and the
 snapshot's age, each "not known" when the reads do not establish it), the
-headline, then each card in the model's order with its badge (coloured by the model's
+headline, then each card in the model's order with its load-line mark (the core's
+drawing, as an `Svg` in a fixed mid tone since an image cannot follow the theme, named
+for a reader who cannot see it), its badge (coloured by the model's
 tone), figure and caption, rows, note, time and actions. One drawing function
 (`pageCards`) draws every tab. A stale, not-known or unbuilt card has a dimmed frame
-and values; a card still reading shows placeholders and no values. The pane decides
+and values; a card still reading shows placeholders and no values. Under the cards
+is the page's one sentence on what it does not show, and, where the page keeps rows
+back as proof (ids, hashes, the reader's own reason words), a "Show proof" button
+that draws them on every tab until it is pressed again or the pane closes. The pane decides
 no word, state or tone: `hooks/core.ts` is every file of the core but its judgement
 (`model.ts`, `shared.ts`, the five pages and `pages.ts`), generated by
 `surfaces/console/sync.ts` (a mod is installed by copying its own folder, so it cannot
-import the core). The terminal keeps its rows and has no tabs; the other views (care,
-operation, receipts, selected context, pending plan) keep their rows on both
-surfaces, and their buttons stay below the cards on every tab.
+import the core). The terminal keeps its rows and has no tabs. The keyboard views (care,
+operation, receipts, selected context, pending plan), the details and the legend are
+the terminal's since November 27, 2026: the desktop pane draws no button for them
+under its cards, only refresh and close. A desktop pane opened on one of those views
+by its command (`/siteworthy care`) still draws its rows, with one way back,
+"back to the console".
 
-The tab row follows the model's `TABS`: a built tab other than the one shown is a
-button; the one shown reads "Overview · shown"; Sites and Recovery read
-"Sites · not in this version" and are not pressable, so neither is told by colour
-alone. The tab shown is session state (`tab`, kept under the shape tag
+The tab row follows the model's `TABS` and draws only the built ones: the tab in view
+is the primary button (pressing it changes nothing) and the others are secondary
+buttons, so the row reads as tabs with the current one filled. Sites and Recovery,
+not built, are left out of the row. The tab shown is session state (`tab`, kept under the shape tag
 `built-tab-v1`, beside `view` and `row`): it survives a reload, and a kept value that
 is not a built tab (a tab not in this version, an older value, another tag) is the
 Overview. Building Receipts (November 13, 2026) kept the tag: the stored value is still
@@ -304,7 +328,7 @@ itself is shown as it came.
 
 **The Receipts tab (November 13, 2026)** lists the newest receipts of the selected
 log from `selected_operation`'s `receipt_entries` (PR #505): when, what, result, site
-and the first 12 characters of each receipt id ("Ask Figaro" carries the full ids),
+and the first 12 characters of each receipt id (the card's ask carries the full ids),
 newest first, and "and N older not listed" for the rest; with older ones left out the
 caption and headline speak for the newest only ("The newest 32 receipts recorded a pass;
 8 older not listed"). A failed outcome is failed, never neutral; a receipt with no
@@ -336,10 +360,28 @@ The Release card shows the label the reader reports for itself (`dev` for a buil
 without one, as it is); it says nothing of when the release was installed or whether
 the previous one is kept.
 
+**Containers in trouble (November 29, 2026).** The Server tab's Containers card
+reads `container_list`'s `container_health`: an "In trouble" row with the count, then
+one row for each container the snapshot recorded as out of memory or in a crash loop
+(at most 16). The card uses the snapshot list number for an unambiguous match. A missing or
+unread health record for this snapshot stays unknown. When inspection stopped
+at the reader’s limit, the card flags how many went unchecked. A positive count
+is then a lower bound. Zero observed problems leaves the total unknown. A reader
+that predates the health record has no such row.
+
+**Container names on desktop.** On the Server tab, choose **Show container
+names** to see the matching list when the current host reads agree. Names can
+identify clients. The list opens locally without another server call, ten at
+a time. **Hide running** keeps each container's original number while filtering
+the list. The console keeps names out of the cards, proof, summaries and
+questions it sends to Figaro. Automatic checks keep your place only while
+the same host snapshot and ordered list of uniquely identified containers
+stay current. A manual refresh, tab change, reconnect or close hides names.
+
 **Disk, memory and load (November 26, 2026).** The Server tab's Disk, memory, load
 card reads `server_overview`'s `host_figures`: what `siteworthy init` recorded with
 the snapshot, captioned "as of the snapshot" and never shown as live. The root disk's
-percentage used is the figure; each disk needs a look at 90% used or under 2 GiB
+percentage used is the figure; each disk needs a look when under 15% or under 2 GiB is
 available. A figure whose `_known` flag is not true is "Not known", never zero, and
 neutral unless its `_failure` word is `out-of-range` (a fault); `unsupported-os`,
 `unreadable` and `malformed` are not alarms. A reader older than host figures sends no
@@ -400,16 +442,30 @@ only before any read has been made. A failed care, operation or overview read st
 clears its held value, as everywhere in this console.
 
 "Read again" reads the overview again, and on desktop every read the tab in view needs.
-"Ask Figaro" attaches the card's text to the person's next typed prompt, through
-the same `prompt.submit.context` grant as selected context: quoted and marked as
-untrusted evidence (the evidence markers and `<>&` escaped, at most 1,600 code
-points), after any context already there, and never sent by the console itself.
-The pane names the card and says it is not approval. It goes with one typed prompt
-from the composer (not a command or a background prompt) and is then dropped.
-Pressing the card's "Ask Figaro" again or "detach card" detaches it; leaving the
-Overview view, choosing another tab (the card is no longer on screen, and coming back
-does not re-arm it), closing the pane, a reconnect, or the card no longer offering
-"Ask Figaro" drops it. It works the same on every tab's cards. Without the prompt-context grant nothing is attached; this console only
+"Needs you" takes the pane's full width; the other cards share the rows under it.
+Each card's ask is named by the verb its standing calls for, and asks at once (Mason's
+choice after the November 27 tour): "What to do next" when something on the card needs
+someone, "Ask why" when the card is stale or not known, "Explain this" otherwise. One press
+puts the card's text in the conversation as this console's note to the model:
+quoted and marked as untrusted evidence (the evidence markers and `<>&` escaped,
+at most 1,600 code points). Once that note is in, the console submits the core's
+question for that verb (for "What to do next": "What should happen next for the <card>
+card in the Siteworthy console, and who has to do it?"), as a prompt of its own, which
+runs when the session is idle.
+The question holds only the card's title, never a value the server sent, and the
+transcript names the console as its sender. Each item that needs someone, on any
+card of any tab, also has an ask of its own beside it (Mason's review, November 27:
+anything that calls for attention should start an action). Its verb and question are
+fixed by the item's name ("How to restart" beside a pending restart, "Plan the updates"
+beside waiting security updates, "Free space" beside a disk that is nearly full; "What
+to do next" for an item with no question of its own), and the whole card rides as its
+evidence. A label the server wrote (a file path, a site, a plugin, a receipt's time) is
+never put in a question: that item is named by its place on the card ("item 2 on the
+\"Files in the web root\" card"), and the card's evidence lists it in that place. A press that could not ask says so in the pane,
+under the cards, until one goes through. If the note is refused, no question
+goes. A press is not approval, and nothing is left attached to the next typed
+prompt. It works the same on every tab's cards. Without the prompt-context grant
+there is no ask; this console only
 runs with all three of its capabilities, so then no pane is drawn at all.
 
 `tests/conformance.test.tsx` holds the drawing to the console core's own answer
@@ -435,7 +491,8 @@ precede audit references in every native section. Source integrity is labeled
 separately from the current care outcome; declared legacy care uses the same
 outcome rules, while receipt-only reads still describe integrity alone. By default
 each view shows only the Last declared reference and an explicit count of earlier
-references hidden. Press `v` (details / caveats) to expand all exact selected audit
+references hidden. Each id in it is on a line of its own and shows its first 12
+characters, so a narrow pane is not filled with hashes broken across lines. Press `v` (details / caveats) to expand all exact selected audit
 references, and press it again to collapse them; expansion makes no server call.
 JSON and monthly reports retain every verified reference. A verified native source
 is not an ok operation unless the current care status and all expectations establish
@@ -487,13 +544,15 @@ Attachment changes no permission and offers no signing, enrollment or mutation p
 `/siteworthy pending` (pane key `n`) reads the sanitized `plugin_update`
 projection from `selected_operation`. It shows operation/site identities, plan,
 candidate and recovery digests, status, approval retention state, consumption,
-outcome and a fixed reason. Missing members say unavailable; null means not
+outcome and a fixed reason. A `recovery` member is present only once a rollback
+of the update is recorded; it is that rollback's outcome, the update then never
+reads ok, and a verified rollback reads attention. Missing members say unavailable; null means not
 selected. Unexpected members are ignored with a notice; neither their names nor
-values are rendered. Only a retained `verified` outcome reads ok. Prepared,
+values are rendered. Only a retained `verified` outcome with no rollback reads ok. Prepared,
 unresolved, consumed without an outcome, failed and uncertain results never read
 ok: failed, uncertain, unverifiable or attention by their own word in the operation
 header and pane. A retained failed outcome cannot arrive with status
-`reconciliation-required`: `internal/pluginupdate/operation.go:140–141` replaces
+`reconciliation-required`: `internal/pluginupdate/operation.go:147–148` replaces
 that status with `result-retained` whenever a retained outcome reason exists.
 Approval happens through the terminal helper. Retention does not establish fresh signature, expiry or
 revocation checks, and historical outcomes do not establish current health.
@@ -516,8 +575,8 @@ qualification. No native acceptance is claimed.
 
 The Pending plan and Operation views show `plugin_update_approval` separately
 from the existing `plugin_update` outcome. The overview includes the approval
-review when an operation was selected. Both use the same ten argument-free read
-tools. This console has no signer, verifier, enrollment or mutation capability.
+review when an operation was selected. The views use `selected_operation` and
+`server_overview` with empty arguments. This console has no signer, verifier, enrollment or mutation capability.
 Approval stays in the existing terminal helper.
 
 The protected reader pins the plan digest selected at startup. It re-reads the

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "siteworthy": {
+      "command": "sh",
+      "args": ["${PLUGIN_ROOT}/bin/siteworthy-app"],
+      "env": {"SITEWORTHY_CLIENT": "antigravity"}
+    },
+    "siteworthy-scan": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/app/scan.mjs"]
+    }
+  }
+}

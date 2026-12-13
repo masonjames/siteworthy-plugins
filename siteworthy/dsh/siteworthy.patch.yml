@@ -1,0 +1,11 @@
+# Early developer preview. Exposes the read-only Siteworthy reader over stdio.
+# Replace the example path in args with the full path to your kit's launcher.
+# Usage: dsh web --patch ~/siteworthy/siteworthy/dsh/siteworthy.patch.yml
+- insert:
+    - id: siteworthy
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: siteworthy
+        transport: stdio
+        command: sh
+        args: ["/Users/you/siteworthy/siteworthy/bin/siteworthy-mcp"]

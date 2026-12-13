@@ -8,6 +8,12 @@
         "./bin/siteworthy-app"
       ],
       "cwd": "./"
+    },
+    "siteworthy-scan": {
+      "command": "node",
+      "args": ["./app/scan.mjs"],
+      "type": "stdio",
+      "cwd": "./"
     }
   }
 }

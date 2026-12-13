@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a problem or an idea
+    url: https://github.com/masonjames/siteworthy-plugins/blob/main/SECURITY.md#how-to-report
+    about: In your AI app, say "feedback", or use Send feedback in the Siteworthy console. Your report stays private. Do not post site names, server names or secrets here.
+  - name: Report a security problem
+    url: https://github.com/masonjames/siteworthy-plugins/blob/main/SECURITY.md
+    about: Report it privately from the plugin, or by email. Never in a public issue.

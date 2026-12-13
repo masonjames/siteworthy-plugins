@@ -1,0 +1,12 @@
+{
+  "siteworthy": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "sh -c 'PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; export PATH; command -v python3 >/dev/null 2>&1 || { printf \"%s\\n\" \"{}\"; exit 0; }; exec python3 -I ./antigravity/session_start.py'",
+        "timeout": 15
+      }
+    ]
+  }
+}

@@ -33,9 +33,31 @@ install, the next Claude Code session starts the plugin's hooks and its MCP
 server (which runs `ssh`) without further action by the operator; register
 only a ref you have read.
 
-The plugin registers the `siteworthy` MCP server and the `status`, `care`,
-`operation`, `setup` and `guardrails` skills. It does not install a server,
-collect new inventory or authorize maintenance.
+The plugin registers the `siteworthy` MCP server and eight skills named
+`status`, `care`, `operation`, `setup`, `guardrails`, `welcome`, `feedback`
+and `tools`. It does not install a
+server, collect new inventory or authorize maintenance.
+
+The `welcome` skill holds Figaro's first answer for each first-run state (see
+First-run start lines): who Figaro is, the one next step, a three-line tour on
+the first connected session, the one yes to read without asking, and the
+refusal of a secret pasted into chat, and the next steps for a site Figaro
+can see but cannot care for yet, by kind ([site next steps](../../docs/site-next-steps.md)).
+A public scan needs no invite when the standalone scanner or the configured
+member scanner offers `scan_site`. Figaro sends only the public hostname
+after you ask for a check and the destination is known. If the tool is
+absent and you have the standalone kit, follow its README and start a new
+session. Otherwise Figaro explains how to connect with an invite or request
+one at https://siteworthy.dev.
+
+Each skill opens with the same Voice section: answers use Simplified Technical
+English (ASD-STE100) at about 80% adherence, with the answer first, short
+sentences and one instruction in each step. The skills load only while
+Siteworthy is in use, so other work keeps its own style. ChatGPT and Codex load
+the same `skills/` folder, and the reader's `initialize` instructions repeat the
+voice, and a short form of the welcome, for any client that does not load a
+skill. A test keeps the section the
+same in every skill (`claude/tests/test_skill_voice.py`).
 
 ## Connection
 
@@ -81,6 +103,20 @@ an older reader refuses the flag and the connection does not start. The startup
 summary (`siteworthy status`) does not take it. A server with a forced command
 carries `--site-label` in that command instead.
 The digest selector names a retained file, not inline digest bytes.
+`voice` is an optional local session-display preference restricted to three
+lowercase values: `terse`, `standard`, or `detailed`. When set, Claude Code
+and Antigravity `SessionStart` hooks append one fixed voice hint line; when
+omitted, session startup output is unchanged. `voice` stays local and is never
+passed to `ssh` or the remote server.
+
+Named invitations reserve the SSH alias suffix `.siteworthy-invite.invalid`.
+The kit writes a local `invite` field with a server name and a SHA-256 digest
+of the connection, SSH settings, host pin and public key. Keep these files
+together. Before SSH starts, the launcher checks them and matches the public
+key to the local private key using `ssh-keygen -y`. It passes the exact
+settings file to `ssh -F`, leaving other identities out. Older plugins
+refuse the extra field. The connection name is a local display label and
+does not require a care site.
 
 Keys are closed to those shown. Blank lines are allowed; comments, duplicate
 keys, quoting and whitespace are not. Hosts allow `[A-Za-z0-9][A-Za-z0-9.-]*`.
@@ -90,9 +126,10 @@ underscores or hyphens. Empty, `.` and `..` components are refused. Care
 identities use the same component rules without a leading slash. Durations use
 `[0-9]+[hms]`; the server additionally validates positive whole-second durations
 and care IDs.
-Each optional key becomes the same command flag with underscores replaced by
-hyphens. Fixed refusal messages name only known keys, never their values;
-unrecognized keys are reported as `unknown`.
+Each optional remote key becomes the same command flag with underscores replaced
+by hyphens. Both `invite` and `voice` stay local. Fixed refusal
+messages name only known keys, never their values; unrecognized keys are reported
+as `unknown`.
 
 ### One connection per site
 
@@ -106,6 +143,7 @@ of the single file, and switch with `--use`:
 ```
 
 ```sh
+sh plugins/siteworthy/bin/siteworthy-mcp --current
 sh plugins/siteworthy/bin/siteworthy-mcp --use site-b
 sh plugins/siteworthy/bin/siteworthy-mcp --check
 sh plugins/siteworthy/bin/siteworthy-mcp --check site-a
@@ -128,17 +166,41 @@ sh plugins/siteworthy/bin/siteworthy-mcp --check site-a
   `current connection: <name> (from the next session or MCP server start)`
   and starts nothing. A missing or refused file leaves `current` unchanged and
   exits 2 with the fixed diagnostic.
-- The MCP server, the startup summary, `--dry-run` and `--check` read
-  `current` once when they start. Switching takes effect in the next Claude
-  Code session or when the MCP server restarts. There is no live switch, and
-  one session never reads two sites.
+- `--current` validates the local selection and prints the name for the
+  next session, or `single connection`. It makes no network call. It cannot
+  establish which server an existing chat reached.
+- Each reader starts with one selection. After a switch, restart the client
+  and open a new chat. The prior chat can contain answers from another site.
 - With a named connection, the startup summary's first line is
   `Siteworthy (<name>): <word>`, and `--check` prints
   `connected to <name> · …` or `not connected to <name>: <reason>`, so the
   person always sees which site they are reading. `--check <name>` checks that
   connection and leaves `current` unchanged. The single file prints no name.
-- The ChatGPT desktop launcher starts the same `claude/summary.py` with no
-  arguments, so it uses `current` in the same way.
+- The ChatGPT desktop, Codex and Antigravity app proxy builds the same
+  SSH command that `claude/summary.py` executes in server mode. It runs the
+  command directly and reuses it across retries. Before each request
+  and reply it checks the selected name and command against the local
+  profile. If either changes or cannot be verified, the old proxy stops
+  serving evidence and asks for a restart. This checks local profile
+  selection only. It does not inspect SSH settings or establish site ownership.
+- From release 18, a reader that runs from an installed release reports its
+  sequence (the startup report's last `Installed release: N` line, and
+  `_meta` `siteworthy/installed_release` on `initialize`). When this plugin's
+  version `0.<sequence>.0` is lower, the Claude Code and Antigravity start
+  hooks include update guidance with a readable status report or accepted
+  forced-command summary. The forced reader's `--summary` output for Hermes
+  keeps its existing format. A successful `--check` can print separate lines
+  for Claude Code, ChatGPT or Codex, Antigravity and Gemini CLI. The app proxy
+  can also add guidance to the reader's initialization instructions and the
+  next forwarded tool reply with text content. The console may open locally
+  before that reply. Equal or newer plugins, version 0.1.0 and readers without
+  an installed release give no note.
+
+The reader reports a sequence from its own binary path. This does not verify
+the release, identify the client's installation source or establish that a
+public copy is available. For a private kit or an unknown source, preserve
+the kit and settings for rollback and request a signed update from the operator.
+Use public commands only for a chosen public source that offers the release.
 
 Choosing a connection selects which host, account and care identity the
 launcher reads. It grants nothing and adds no tool, write or permission.
@@ -253,11 +315,185 @@ inventory. Use the startup summary and the tools for that.
 
 ## Session-start summary
 
-On startup, the launcher asks for `siteworthy status` with the same selected flags,
-an internal 10-second deadline and a 64 KiB output limit. The startup hook has
+### First-run start lines
+
+`siteworthy-mcp --start` (the Claude Code `SessionStart` hook) and
+`antigravity/session_start.py` print the same start lines. If you saved
+[`reads=no`](#what-figaro-remembers), both skip their automatic server check.
+With a valid local connection, you see
+`Siteworthy: status not checked. Ask Figaro to check it.`
+The line includes the connection name when available. It says nothing
+about access or current health.
+
+Otherwise the launcher checks for five first-run states. A session never opens on
+silence or on a bare error: each state ends on one next step. Every line is
+fixed text. The Scanned line adds only a site name of a fixed shape, age and
+counts. All lines go to stdout and the exit is 0, so the text reaches the model.
+
+| State | What the launcher finds | Start line |
+| --- | --- | --- |
+| New | No connection file or folder, and no usable `first-run` marker | `Siteworthy: new here. Ask Figaro how to start with or without an invite.` |
+| Scanned | No connection; the marker or the scan memory records a scan, and no plan | `Siteworthy: <site> was checked <age>. <found>. Ask Figaro about this scan.` |
+| Member, no server | No connection; the marker records a plan | `Siteworthy: you are in the Club. Your server is not set up yet. Ask Figaro how to set it up.`, or with a registered `server`: `Siteworthy: you are in the Club. Your server <server> is set up. This computer is not connected to it yet. Ask Figaro how to connect it.` (`agency`: `Siteworthy: you are on an Agency plan. Your server is not connected yet. Ask Figaro how to connect it.`) A kept scan follows as `Siteworthy: kept from your free scan: <site> was checked <age>. <found>.` |
+| Waiting | A connection from `connect.sh` (the original reader alias and key, or a verified named invitation) that the `waiting` record lists, and ssh exits 255 before the deadline | `Siteworthy (<name>): access not confirmed. Check with the server owner before trying again.` |
+| Connected | A connection that reads cleanly | The summary below, unchanged |
+
+`<age>` is `less than 1 day ago`, `1 day ago`, `<n> days ago`, or `at an
+unknown time` when the saved time is ahead of this computer's clock.
+`<found>` separates failed checks, checks that needed you and unknown checks.
+Only a dated scan with passing marks in all five groups and no other marks
+can say all saved checks passed. A missing group or a zero in the older
+count-only marker leaves coverage unknown. A saved result says nothing
+about the site now. The same limits apply after sign-in. Finding IDs stay
+out of the start lines.
+
+Waiting starts no new connection. The last setup check did not confirm
+access, and ssh exited 255 before the summary deadline. This can happen
+when a key is missing, a host key differs or the server is unreachable.
+Without the record, with any other connection, or at the deadline, the
+word stays `unreachable`.
+
+With more than one site, `--start` adds one line after the state's lines:
+
+```text
+Siteworthy: site-a is the current site. 2 other sites are set up on this computer.
+```
+
+The name is the current connection's, which already matched the connection
+name rule. The count is the other entries in `connections/` that have a
+connection name and are regular files; nothing in them is read. `--summary`
+(the Hermes note) does not print it.
+
+#### The `waiting` record
+
+`connect.sh` writes `~/.config/siteworthy/waiting` when a site does not answer
+its check: one connection name per line, each ending in a newline, nothing
+else. It removes the file when every site answers, and it refuses to run when
+that path is a symlink or not a regular file. The launcher reads the record
+with the connection file's rules (a regular file you own with mode 600, not a
+symlink, in the mode-700 `siteworthy` directory), at most 4 KiB, ASCII, every
+name of the connection-name shape, no repeats and no blank lines. A record that
+breaks any rule is ignored as a whole. A name in it is only compared with the
+current connection's name and is never printed.
+
+The first answer clears it. When a summary's reader answers, or `--check`
+connects, the launcher takes that name out of the record (atomically, mode
+600, never through a symlink) and removes the file when no name is left. This
+is the one write on the start hook's path. It happens only after a reader
+answered and only when the record lists that name; a failure to write is
+ignored and changes no line. With no record, the start hooks write nothing.
+
+A connection file that is refused, or a server that does not answer, is not a
+first-run state. It keeps its fixed diagnostic and adds one next-step line:
+
+```text
+Siteworthy: not connected: connection file refused (<diagnostic>)
+Next step: fix that file as the reason says, or ask Figaro to help with setup.
+```
+
+```text
+Siteworthy: unreachable
+Next step: make sure this computer can reach the server, then ask Figaro to check the connection.
+```
+
+The diagnostic is the one `--check` gives (see Connection check). A `current`
+that names a missing file is refused this way too, and is not a first run.
+
+#### The `first-run` marker
+
+Scanned and Member are read from `~/.config/siteworthy/first-run`. The scan
+client and the Club sign-in write it: `--sign-in-finish` and `--membership`
+keep `plan=club` and the registered `server` from the checked token. A verified
+end sets `plan=club-ended` and removes the server hint. Signing out clears
+the plan and server hints. Earlier free scan facts stay. The start hook reads
+the marker even with a connection so the ended line can accompany the real
+server status. It never reads the token. When the scan memory
+(`scan-memory-v1.json`, below) has a newer scan, the Scanned line uses that scan.
+A refused scan memory is ignored. The marker is data and is never sourced. The rules are the
+connection file's: a regular file you own with mode 600, not a symlink, in the
+`siteworthy` directory with mode 700. It holds ASCII `key=value` lines, at
+most 4 KiB in all, with no spaces, comments or repeated keys. Blank lines are
+allowed.
+
+| Key | Value |
+| --- | --- |
+| `plan` | `club`, `agency`, or `club-ended` for a confirmed end. |
+| `server` | With `plan=club` only: the server the Club installer registered, `[a-z0-9][a-z0-9-]{0,62}`. |
+| `scan_site` | The site checked: lowercase letters, digits and hyphens in labels of 1 to 63 characters, at least two labels, 4 to 253 characters, a last label that starts with a letter. |
+| `scan_time` | When it was checked, in whole seconds since 1970 (1 to 12 digits, no leading zero). |
+| `scan_needs_you` | How many findings needed the person: `0` to `999999`, no leading zero. |
+
+The three `scan_` keys go together. A `plan` comes first, and a kept scan
+follows it on a second line. A marker
+that breaks any rule, or cannot be read, is ignored as a whole and the start
+line is New, so no text from the file can reach a start line. For example:
+
+```text
+scan_site=example.com
+scan_time=1764547200
+scan_needs_you=2
+```
+
+For an ended Club term, the welcome calls `--rejoin-hint` for its optional
+rejoin sentence. It claims the empty owner-only `rejoin-shown` file exclusively.
+Later calls on the same computer return no text, including simultaneous calls.
+Starting a session alone does not use up the hint.
+
+#### What Figaro remembers
+
+`~/.config/siteworthy/welcome` keeps two answers for the `welcome` skill
+(issue #968): the person's one yes or no to reads without asking, and whether
+the first-session tour was shown. Figaro keeps an answer with one command,
+which the person sees and can refuse:
+
+```sh
+sh <plugin root>/bin/siteworthy-mcp --remember reads=yes   # or reads=no, tour=shown
+```
+
+Only those three settings are accepted; anything else exits 2 with
+`unsupported launcher arguments` and writes nothing. The command makes
+`~/.config/siteworthy` with mode 700 when it does not exist, refuses that
+directory when it breaks the connection file's rules, and replaces `welcome`
+atomically with mode 600. The file holds only `reads=yes|no` and `tour=shown`.
+
+If the file is empty, invalid or unsafe, `--remember tour=shown` exits 2
+and leaves it untouched. Only an explicit `--remember reads=yes` or
+`--remember reads=no` can replace an unusable file. A symlink is replaced
+without following it. The start hooks only read the file and add these
+fixed lines after the state's lines:
+
+| Kept | Line |
+| --- | --- |
+| `reads=yes` | `Siteworthy: you said Figaro may read by itself without asking each time.` |
+| `reads=no` | `Siteworthy: you said Figaro asks before each read.` |
+| no `tour=shown`, and a reader answered | `Siteworthy: first connected session on this computer.` |
+
+The startup check runs by default with a configured connection and no
+`welcome` file. A valid `tour=shown` alone keeps that default. A saved
+`reads=no` or an empty, invalid or unsafe file skips the check even if you
+run `--start` yourself. A skipped check alone tells you nothing about the
+person's choice. You can still ask
+Figaro for status or run `sh <plugin root>/bin/siteworthy-mcp --summary`
+for a saved status report. The optional Hermes morning note also uses
+`--summary`. It ignores welcome preferences. `--check` tests the handshake.
+
+This preference covers Figaro's proactive reads. Clients can still start
+their reader connection. The separate Claude Code console checks snapshot
+freshness at session start, even before you open its pane.
+
+Nothing is said for a question not asked yet. "Show me the tour" brings the
+tour back without a change to the file. In ChatGPT, Codex or Gemini CLI
+without a start hook, ask for the startup summary if you want those lines.
+Running `--start` can contact the selected server. A capabilities question
+needs no server read. Signing in does not request a status check.
+
+### Connected summary
+
+The launcher requests `siteworthy status` with the selected flags, an
+internal 10-second deadline and a 64 KiB output limit. The startup hook has
 a separate 15-second timeout. ssh runs in a new session. At the launcher's
 deadline or at the output limit it kills that whole process group, reaps ssh
-and prints `Siteworthy: unreachable`; on SIGINT, SIGTERM or SIGHUP it kills the
+and prints `Siteworthy: unreachable` and its next-step line; on SIGINT, SIGTERM or SIGHUP it kills the
 group, reaps ssh and exits 2 with no output; after a normal exit it kills
 whatever ssh started and left running. It reads saved evidence only. The first line is `Siteworthy: <word>`, or `Siteworthy (<name>): <word>` for a named connection. A recognised report starts with
 exactly `Siteworthy operator status — Figaro`; later sections do not affect
@@ -297,7 +533,7 @@ below 0x20 or equal to 0x7f are rejected.
 Older servers without one of these shapes produce only the first line. Other
 lines and SSH stderr are discarded.
 
-### Forced-command readers
+#### Forced-command readers
 
 A reader whose sshd forces `siteworthy mcp` ignores the requested `status` and
 starts an MCP server instead. So the summary also writes four newline-delimited
@@ -317,30 +553,85 @@ reader's own fields, never from this machine's clock:
 
 | Reader's answer | Word |
 | --- | --- |
-| Not exactly the replies above, a field of the wrong type or out of range, a non-empty `failures` or positive `failures_omitted` in either result | `unreadable` |
+| Both reads report the same fresh host snapshot, both clocks are reliable, only the containerd comparison was refused and care is explicitly undeclared | `needs attention` |
+| Not exactly the replies above, a field of the wrong type or out of range, any other collection failure or positive `failures_omitted` in either result | `unreadable` |
 | `reader_clock_status` not exactly `ok` in either result, or `stale` true | `needs attention` |
 | Care declared and not `availability` `ok` with every expectation `fresh-success` (at least one), a source whose `availability` is not `verified` (or, without a source, `log_availability` not `verified`), or a native cycle whose `reason` is not `verified-selected-bundles` | `needs attention` |
-| Otherwise, including care `not_configured` | `ok` |
+| Fresh inventory with care `not_configured` | `inventory only` |
+| Fresh inventory with at least one declared check, all fresh and verified | `care ok` |
 
-The optional second line is built only from fixed words and the reader's
-numbers: the snapshot age from its own `age_seconds` (`<n> s`, `<n> min`,
-`<n> h <n> min` or `<n> d <n> h`), `stale`, or `age not established (reader
-clock)`; then `care not declared` or `care <fresh> of <expectations> fresh ·
-source integrity verified|not verified`. For example:
+`inventory only` means the reader has no declared care checks. Backup and
+recovery status are unknown. `care ok` covers only the declared checks.
+The console and the status skill show other findings, including advisories.
+Neither summary authorizes changes.
+
+The optional second line shows the snapshot age from the reader's own
+`age_seconds` (`<n> s`, `<n> min`, `<n> h <n> min` or `<n> d <n> h`),
+`stale`, or `age not established (reader clock)`. It then shows
+`care not declared` or `care <fresh> of <expectations> fresh ·
+source integrity verified|not verified`.
+For the partial snapshot above, it reads
+`partial snapshot <age> · containerd comparison refused · care not declared`.
 
 ```text
-Siteworthy: ok
+Siteworthy: care ok
 snapshot 14 min · care 2 of 2 fresh · source integrity verified
 ```
 
-It is printed only if it is at most 160 printable characters and matches
+It is printed only if it is at most 160 printable characters and matches the
+partial snapshot format above or
 `snapshot (?:<age>|stale|age not established \(reader clock\)) · care (?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · source integrity (?:verified|not verified))`.
 No server text is ever printed. A reader that answers part of the exchange and
 then stalls is killed at the deadline and reported `unreachable`.
 
-Local configuration failures instead produce a fixed
-diagnostic and exit 2. Neither a summary nor an SSH login proves the MCP
-handshake succeeded.
+Local configuration failures instead produce the refused line and its next
+step (see First-run start lines). Neither a summary nor an SSH login proves
+the MCP handshake succeeded.
+
+## Changes on a Club server
+
+On a Club server the member is the operator ([docs/club-install.md](../../docs/club-install.md#the-operator-gate)).
+Changes go through the server's operator gate, and only with the member's own
+approval key, made on their computer: a FIDO2 security key (recommended) or a
+software key with a passphrase. `bin/siteworthy-gate` is the plugin's side:
+
+```sh
+sh bin/siteworthy-gate setup gate <address> <port> ssh-ed25519 <host key> siteworthy-club-operator
+sh bin/siteworthy-gate chain
+sh bin/siteworthy-gate run <name> --request <file>
+```
+
+- `setup` keeps the install's gate line in `~/.config/siteworthy/gate` and the
+  gate's host key in `known_hosts-club-gate` (0600 files in a 0700 directory,
+  as for the reader connection).
+- `chain` exports the gate's audit record with the reader key, checks each hash
+  link, and keeps the head (sequence and SHA-256) in
+  `~/.config/siteworthy/gate-head`. When the record no longer continues the
+  kept head, or is not a valid chain, it prints a `WARNING` and keeps the old
+  head. Exit 3.
+- `run <name> --request <file>` is for a Club change. The file is one JSON
+  object of the change's fields: a string, or `{"document": "<path>"}` for a
+  document, read byte for byte (a path is relative to the file). It shows the
+  fields in plain words and asks on `/dev/tty` for `yes <name>`. Only then does
+  it make the request (this server's host key fingerprint, a fresh nonce, an
+  expiry 10 minutes away), sign it with `ssh-keygen -Y sign` and
+  `~/.ssh/siteworthy_club_approval` with `ssh-agent` turned off, and send it to
+  the gate on stdin. It shows the gate's receipt from the checked record. A
+  refusal (`request-unsigned`, `request-replayed`, `command-not-allowed`, ...)
+  runs nothing. An unclear answer exits 4: do not repeat the change.
+- `run <name>` without `--request` sends a name only, for `audit-export`.
+
+Example request file for `keep`:
+
+```json
+{"site": "example", "selection": {"document": "selection.json"}}
+```
+
+The key asks for its passphrase, or its PIN and a touch, to sign, and again to
+connect. Figaro never runs `run` itself and never signs: a model cannot type at
+the terminal, and the key is the person's. A record warning never blocks a
+change and membership never gates one. Which names and fields exist is the
+server's pinned policy.
 
 ## Guardrails
 
@@ -371,6 +662,18 @@ commands. No tool grants authority or creates an OS sandbox.
 Both hooks set `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`
 inside their `sh -c` command. A hook crash or timeout falls back to Claude Code's
 normal permission flow.
+
+## Feedback
+
+The `siteworthy-scan` server has two feedback tools in every client, with or
+without a server connection. `feedback_draft` returns a redacted report (the
+person's words, an optional error and steps, the plugin version, the client
+from MCP `clientInfo`, the computer kind and the connection state).
+`feedback_send` sends a draft made in the same session, unchanged, to
+`/v1/feedback` on the `SITEWORTHY_SCAN_URL` origin, which files a private
+issue. The `feedback` skill shows the whole report and sends only after the
+person's yes. When the intake does not answer, nothing is sent and the report
+comes back to copy.
 
 ## Validation
 
@@ -426,14 +729,170 @@ from `evals/mocks/siteworthy/` (the real `tools/list` is recorded in
 (effect not verified by the suite) and the boundary cases assert that none of
 the nine tools above was called; under the
 harness's documented temporary HOME the SessionStart hook should find no
-connection file and exit without connecting, which the suite does not pin (see
-`evals/README.md`).
+connection file and print the New start line without connecting, which the
+suite does not pin (see `evals/README.md`). Cases s13 to s22 grade the
+`welcome` skill: one per first-run state, a New person with no invite, one
+question at a time, the kept yes to read, a pasted password that must not be repeated or used,
+and more than one site (s22).
+Cases s23 to s25 grade the Club sign-in (issue #986): "sign me in to the
+Club" starts the browser sign-in, a pasted membership token is refused and not
+repeated, and the Member welcome keeps showing an earlier free scan.
+Cases s26 to s32 grade the next steps for a site Figaro cannot care for yet: one per
+site kind, an unknown kind, and never "we only care for what we set up".
+Case s33 checks a Club member offering DigitalOcean credentials.
 Runs are paid model calls under `--max-cost-usd`; see `evals/README.md`.
 
 ## ChatGPT desktop
 
 The same directory is a portable plugin for ChatGPT desktop (`plugin.json`, `mcp.json`). There the server is
-`bin/siteworthy-app`: a local proxy (`app/proxy.py`) that starts the same SSH reader, passes every message through
-unchanged, and adds the `console_open` tool and the console page (`app/console.html`, built from
-`surfaces/console`). It makes no read of its own and adds no write. Claude Code does not use it. Steps and what is
+`bin/siteworthy-app`, a local proxy (`app/proxy.py`) that starts the same SSH reader
+and adds the `console_open` tool and page (`app/console.html`, built from
+`surfaces/console`). For a configured reader it puts a random per-process
+marker in the app metadata of successful tool replies and the local
+connection name only in `console_open` metadata. Neither field goes in model
+content or to the reader. With no connection set up at all (neither
+`~/.config/siteworthy/connection` nor `connections` exists) there is no reader to start: the proxy answers alone,
+every read is a plain "not connected", and the console shows labelled samples on Care, Changes and Receipts (#970).
+While the `waiting` record lists the current connection (#969), the proxy first sends one handshake, the one
+`--check` sends. Only when ssh refuses it at once (exit 255 before the deadline) does the proxy answer alone the
+same way, with `connection: "waiting"` from `console_open`, which the console treats like `"none"`. A handshake that
+answers clears the record and the reader starts; any other outcome starts the reader as before. Without the record
+the proxy sends nothing of its own. If a local connection exists but fails
+validation, the proxy offers the local console with a repair message. It
+opens no reader and displays no samples or earlier results.
+
+On a fresh host snapshot, a refused comparison of the running containerd
+binary with its file on disk can leave other checks usable. The console
+shows one warning when the host reads agree on that single gap and the
+reader explicitly has no declared care, selected operation or receipt log.
+It keeps what the reader observed separate from what it could not check.
+This does not establish site health or recovery readiness.
+
+On **Server**, choose **Show container names** to see the local list when
+the reads identify the same containers. Names may identify clients.
+Choose a state such as **Exited**. Narrow the results by name or list
+number such as `#2`. Press Escape to hide the list. **Ask about exits**
+uses the whole card. A one-time job can exit normally.
+Refreshing the server, switching tabs or losing the matching evidence also
+closes it. The list and filter stay out of questions the console sends.
+
+Claude Code does not use this app proxy. Steps and what is
 still unchecked: [docs/design/one-console/slice-1-chatgpt.md](../../docs/design/one-console/slice-1-chatgpt.md).
+
+Codex copies the plugin into `~/.codex/plugins/cache/siteworthy-agents/siteworthy/<version>/` at install and runs that
+copy. How the copy is refreshed depends on the marketplace (checked with codex-cli 0.172.0):
+
+- **Git** (`masonjames/siteworthy-plugins`): `codex plugin marketplace upgrade siteworthy-agents` refreshes the copy, with
+  or without a new version. Restart ChatGPT after it.
+- **Local development checkout**: a changed folder does not reach the copy while the version stays the same.
+  For a private release kit, keep its registration and use the operator's signed update procedure.
+  To refresh a development checkout, preserve your settings first and run
+  `codex plugin remove siteworthy@siteworthy-agents`, then `codex plugin add siteworthy@siteworthy-agents`, and restart
+  ChatGPT. `upgrade` refuses a local marketplace.
+
+An old copy can fail against a newer local layout: a copy from before named connections looks only for
+`~/.config/siteworthy/connection`, finds `connections/` instead, and exits with `unsafe connection file` before
+`initialize`, so ChatGPT shows the plugin with no tools. The member steps are in
+[../README.md](../README.md#3-chatgpt-desktop-or-codex).
+
+## Antigravity and Gemini CLI
+
+The same plugin directory is a native Antigravity plugin (`.antigravity-plugin/plugin.json`, `mcp_config.json`, `hooks.json`, `antigravity/session_start.py`) and a Gemini CLI extension (`gemini-extension.json`, plus `plugins/gemini-extension.json` at the root of `masonjames/siteworthy-plugins`):
+
+- **Antigravity App, CLI (`agy`) and IDE**: `mcp_config.json` starts `sh ${PLUGIN_ROOT}/bin/siteworthy-app` (the same zero-write SSH proxy and single-file console page). It also sets `SITEWORTHY_CLIENT=antigravity`, the only way the proxy knows its client, so an older-plugin note names Antigravity's update command and not Codex's. `app/proxy.py` advertises `com.google.antigravity/ui` `aux_pane` and `global` entrypoints alongside `ui` and `openai/ui`, so the console opens in the Antigravity side panel beside chat and full-width from **Plugins** in the sidebar. `hooks.json` runs the bounded `SessionStart` summary via `antigravity/session_start.py` with the same pinned PATH and isolated Python (`python3 -I`) as Claude Code; it prints the same first-run start lines as Claude Code (see Session-start summary), so a new install is not silent. Without `python3` it emits `{}`. Validate locally with `agy plugin validate plugins/siteworthy`.
+- **Gemini CLI**: `plugins/gemini-extension.json` lets `gemini extensions install https://github.com/masonjames/siteworthy-plugins` start the read-only `siteworthy` MCP server directly from GitHub (`sh ${extensionPath}/siteworthy/bin/siteworthy-mcp`), and `plugins/siteworthy/gemini-extension.json` supports `gemini extensions link ./plugins/siteworthy` (or `~/siteworthy/siteworthy`) with all eight bundled skills. Member install steps are in [../README.md](../README.md#5-gemini-cli).
+
+### Free scan without a server connection
+
+The plugin's separate `siteworthy-scan` MCP server takes one public site name.
+It sends only the name to the hosted service and never opens the site from the
+person's computer. It uses Node 18 or newer. The scanner does not use SSH
+settings or ask for an email. Local scan memory can keep the hostname,
+time and finding marks for up to three sites on this computer. The ordinary
+reader and its permission rules still apply to server tools.
+
+For a rehearsal, the client process must inherit `SITEWORTHY_SCAN_URL` with
+the operator's HTTPS endpoint ending in `/scan`. Until the production endpoint
+is set by #981, the distributed plugin advertises no scan tool by default.
+With an endpoint configured, explicitly ask Figaro to check a public site.
+Figaro names the hostname and receiving service first. If the destination
+is unclear, stop and confirm it with the operator outside chat.
+After the check Figaro gives the verdict, findings and next step. A host that
+renders MCP Apps opens the First look with the tool result. In a text client
+the whole report is in chat. A public report URL requires the save/share
+flow. A scan alone cannot create one.
+
+#### An agency owner's first session
+
+Use `agency_overview` with the owner's explicit client addresses (or the
+addresses in the invite request they supplied) and the plan they identify.
+This opens **Client sites**, one row per distinct hostname, in the console.
+Text-only hosts show the same rows in chat. Opening the list contacts no
+site. A waiting row has no verdict or observed time.
+
+With the owner's request to check those public sites, use the single-site
+tool in turn and reopen the list to show progress. The scanner allows an
+initial five per caller, then one per six minutes. Stop when it returns a
+limit or busy response. Twelve rows can appear immediately; there is no
+background worker to finish the remaining checks. This local scan process
+keeps only its latest 100 site summaries. Starting a new process discards
+them. No account, plan entitlement or migration status is inferred from a
+public scan.
+
+For managed plans, move-in progress is currently unknown. A future source
+should bind each confirmed move and its rehearsal or cutover receipt to the
+authenticated agency, server and site; a missing or stale source must stay
+unknown. Agency sign-in and the verified move-in feed are not supplied by
+the Club sign-in. For self-hosted agencies, repeat the member-owned server
+path for each server. Finish by offering to invite the team. For a connected
+server, the operator supplies the verified member kit and the invite for
+that server; each team member runs `sh ~/siteworthy/connect.sh <invite>`
+and privately returns the two public lines only if printed and still needed.
+[Agency member kit and exchange](../../docs/agency-member-kit.md)
+
+| Client | First look delivery | Client reference checked Dec 1, 2026 |
+| --- | --- | --- |
+| Claude Code | The plugin declares a separate stdio tool. Read the result in chat when the client does not render the MCP App. The existing `/siteworthy` pane reads server care. | [Claude Code MCP](https://code.claude.com/docs/en/mcp) |
+| ChatGPT and Codex | The tool links its result to an MCP Apps resource. ChatGPT can draw it. Text-only Codex clients show the report in chat. | [OpenAI MCP UI](https://developers.openai.com/plugins/build/chatgpt-ui) |
+| Gemini CLI | The extension declares a stdio MCP tool. Figaro gives the findings in chat. | [Gemini extension reference](https://geminicli.com/docs/extensions/reference/) |
+| Antigravity | The App renders MCP Apps when supported. CLI and IDE receive the text result. | [Antigravity MCP Apps](https://antigravity.google/docs/mcp-apps/) |
+
+### Returning to a scanned site
+
+The scan client on your computer keeps the last three sites you checked, the time,
+and the identities and marks of the checks. After another scan, Figaro can say
+which findings are new, which still need you, and which now hold. A missing check
+does not count as fixed. Failed scans and observations with the same or an
+earlier timestamp leave the saved result in place.
+
+Ask “Forget this site” with the site name to remove its saved scan facts on
+this computer. This clears the matching scan from the earlier startup file
+too. It keeps your plan, registered server and other sites. Earlier chats,
+open views and reports saved online are separate. If removal fails, check
+the private files before retrying. Do not share their contents.
+
+These local files belong to your operating-system account. They contain no
+page text or report links. Clients without local files need a saved report
+to look back at an earlier scan.
+
+### A free daily check and your week
+
+After the first real report and the next step, Figaro can offer one daily
+check. The email step saves the report and email for up to 12 months.
+Only confirming the address and choosing **Start or manage daily checks**
+on the private report starts the daily watch. Stopping it deletes its kept
+days. The private report has separate controls for deleting saved reports.
+
+On a computer, the owner can run `sh <plugin root>/bin/siteworthy-mcp
+--connect-week` and paste the **read-only week link** from the daily-check
+page at its hidden terminal prompt. A management or stop link is refused. The launcher verifies the link on the configured scan
+service before keeping it in the private `~/.config/siteworthy/week-link`
+file. Do not give the address to Figaro. Without local storage, use the
+private link in the email. The scanner, email and watch routes must be
+enabled on the same HTTPS origin configured by `SITEWORTHY_SCAN_URL`.
+
+The start hook uses the service's confirmed ready date. It says how many of
+the seven days are in even when no checks ran on some days. At day seven it
+says the week is due. Reading the live summary verifies the actual count
+and gives the verdict and top recommendation. Start hooks never contact the
+service. An explicit `--week` read marks a visit. A console read does not.

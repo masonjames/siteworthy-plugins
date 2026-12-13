@@ -1,0 +1,15 @@
+{
+  "name": "siteworthy",
+  "version": "0.21.0",
+  "description": "Siteworthy: scan and care for your sites from your AI. The free security scan with PageSpeed results is planned. In the beta, invited teams can read saved WordPress hosting inventory. Where site care is configured, check records of backups and updates.",
+  "mcpServers": {
+    "siteworthy": {
+      "command": "sh",
+      "args": ["${extensionPath}/siteworthy/bin/siteworthy-mcp"]
+    },
+    "siteworthy-scan": {
+      "command": "node",
+      "args": ["${extensionPath}/siteworthy/app/scan.mjs"]
+    }
+  }
+}

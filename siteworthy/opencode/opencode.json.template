@@ -1,0 +1,13 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "siteworthy": {
+        "type": "local",
+        "command": ["sh", "/Users/you/siteworthy/siteworthy/bin/siteworthy-mcp"],
+        "codemode": false
+      }
+    }
+  },
+  "skills": ["/Users/you/siteworthy/skills"]
+}

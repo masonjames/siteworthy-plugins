@@ -14,7 +14,7 @@ declare module 'claude-code' {
   }
 }
 
-// Bounded retained evidence only. These strings grant no execution authority.
+// Bounded retained evidence only. These fields grant no execution authority.
 export type ApprovalView = {
   operation_id: string
   identity: { agency: string; installation: string; server: string; site: string }
@@ -28,4 +28,5 @@ export type ApprovalView = {
   revocation_verification: string
   reason: string
   notice: string
+  risk?: { score: number; level: 'low' | 'medium' | 'high'; explanation: string }
 }

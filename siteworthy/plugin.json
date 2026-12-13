@@ -1,15 +1,15 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "siteworthy",
-  "version": "0.1.0",
-  "description": "Read-only Siteworthy console: a server's care, restore tests, updates and receipts.",
+  "version": "0.21.0",
+  "description": "Siteworthy: scan and care for your sites from your AI. The free security scan with PageSpeed results is planned. In the beta, invited teams can read saved WordPress hosting inventory. Where site care is configured, check records of backups and updates.",
   "author": { "name": "Mason James" },
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "Siteworthy",
-        "shortDescription": "Read-only console for a Siteworthy server",
-        "longDescription": "See what needs you on a Siteworthy server: care checks, restore tests, updates waiting, the server and its receipts. Read-only.",
+        "shortDescription": "WordPress care from your AI",
+        "longDescription": "In the beta, you can ask Figaro, your Siteworthy assistant, what is installed on your WordPress hosting server and when it was last checked. Your agency invites you to a read-only connection. Claude Code and Codex have used it to read an agency server's saved inventory.\n\nWhen your server records site care, you can see when backups last ran, whether a restore check is fresh, and which updates are waiting. Figaro reads those records. You decide what to do next.\n\nA free security scan for public sites is planned. The report will include PageSpeed results, accessibility checks and SEO findings. The plan lets you scan without signing up.",
         "developerName": "Mason James",
         "category": "Developer Tools",
         "capabilities": ["Interactive", "Read"],

@@ -1,4 +1,6 @@
+import datetime
 import errno
+import fcntl
 import json
 import math
 import os
@@ -9,6 +11,7 @@ import stat
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 KEYS = (
     "host", "user", "state_dir", "receipt_log_dir", "maintenance_case",
@@ -17,8 +20,16 @@ KEYS = (
     "recovery_plan_digest", "care_installation", "care_site",
     "care_backup_within", "care_recovery_within",
     "care_cycle_dir", "care_cycle_request_pin", "care_cycle_checker_key",
-    "care_cycle_selection", "site_label",
+    "care_cycle_selection", "site_label", "voice", "invite",
 )
+# Local fields that are never passed to ssh or the remote server.
+LOCAL_KEYS = ("voice", "invite")
+VOICES = ("terse", "standard", "detailed")
+VOICE_HINTS = {
+    "terse": "Siteworthy voice preference: terse (strict short ASD-STE100 answers, facts and commands only, no extra commentary).",
+    "standard": "Siteworthy voice preference: standard (concise ASD-STE100 at about 80%, natural and direct).",
+    "detailed": "Siteworthy voice preference: detailed (full context, reasoning, and supporting evidence alongside facts).",
+}
 # The display name `siteworthy mcp --site-label` gives the care site; the
 # reader checks the same form. `siteworthy status` has no such flag.
 SITE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -51,6 +62,7 @@ AGE = r"(?:[0-9]{1,12} s|[0-9]{1,12} min|[0-9]{1,12} h [0-9]{1,12} min|[0-9]{1,1
 MCP_LINE = re.compile(
     r"snapshot (?:" + AGE + r"|stale|age not established \(reader clock\)) · care "
     r"(?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · source integrity (?:verified|not verified))"
+    r"|partial snapshot " + AGE + r" · containerd comparison refused · care not declared"
 )
 # --check sends the setup skill's handshake and nothing else.
 CHECK_REQUESTS = b"".join(json.dumps(message, separators=(",", ":")).encode() + b"\n" for message in (
@@ -72,6 +84,111 @@ VERSION = re.compile(
     r"dev|(?:v?[0-9]{1,9}(?:\.[0-9]{1,9}){0,3}(?:-[0-9A-Za-z]{1,32}(?:\.[0-9A-Za-z]{1,32}){0,3})?"
     r"-[0-9]{1,9}-g)?[0-9a-f]{12,40}(?:\.dirty)?"
 )
+
+
+# The plugin's own version is 0.<release>.0 from release 18 on (docs/releases.md).
+# 0.1.0 predates that numbering and says nothing about a release.
+PLUGIN_VERSION = re.compile(r"0\.([1-9][0-9]{0,8})\.0")
+RELEASE_LINE = re.compile(r"Installed release: ([1-9][0-9]{0,8})")
+# A server release says nothing about this client's source or what has shipped publicly.
+KIT_UPDATE = ("For a private kit or unknown source, keep your kit and settings for rollback. Ask your operator for a signed update. "
+              "If your current public source offers this release, run ")
+CLAUDE_UPDATE = (KIT_UPDATE + "claude plugin marketplace update siteworthy-claude && "
+                 "claude plugin update siteworthy@siteworthy-claude. If you installed the console from that source, "
+                 "also run claude plugin update siteworthy-console@siteworthy-claude. Restart Claude Code")
+CODEX_UPDATE = (KIT_UPDATE + "codex plugin marketplace upgrade siteworthy-agents, "
+                "then restart ChatGPT or Codex")
+ANTIGRAVITY_UPDATE = (KIT_UPDATE + "agy plugin install "
+                      "https://github.com/masonjames/siteworthy-plugins/tree/main/siteworthy, then restart Antigravity")
+GEMINI_UPDATE = KIT_UPDATE + "gemini extensions update siteworthy"
+
+# First-run start lines (issue #967). Each is fixed text; the Scanned and
+# Member lines add only a site name of the SITE shape, a server name of the
+# NAME shape and numbers.
+NEW = "Siteworthy: new here. Ask Figaro how to start with or without an invite."
+ENDED = ("Siteworthy: your Club membership ended. Your sites stay on your server. "
+         "You can still approve changes, read receipts, restore a backup and keep your sites.")
+PLANS = {"club": "you are in the Club", "agency": "you are on an Agency plan"}
+MEMBER = "Siteworthy: %s. Your server is not connected yet. Ask Figaro how to connect it."
+# The Club's Member line says what is not done yet (issue #986): the Club
+# installer has not registered a server, or this computer has no connection.
+CLUB_NO_SERVER = "Siteworthy: you are in the Club. Your server is not set up yet. Ask Figaro how to set it up."
+CLUB_SERVER = ("Siteworthy: you are in the Club. Your server %s is set up. "
+               "This computer is not connected to it yet. Ask Figaro how to connect it.")
+# A free scan kept on this computer stays shown after a sign-in.
+KEPT_SCAN = "Siteworthy: kept from your free scan: "
+WAITING = "access not confirmed. Check with the server owner before trying again."
+REFUSED_NEXT = "Next step: fix that file as the reason says, or ask Figaro to help with setup."
+UNREACHABLE_NEXT = ("Next step: make sure this computer can reach the server, "
+                    "then ask Figaro to check the connection.")
+# connect.sh names the reader with this SSH Host alias and makes this key.
+INVITE_HOST = "siteworthy-agency-reader"
+INVITE_KEY = ".ssh/siteworthy_agency_reader_ed25519"
+# ~/.config/siteworthy/first-run: what the scan client and the sign-in leave
+# for the start line. It is data, read like a connection file.
+FIRST_RUN = "first-run"
+FIRST_RUN_KEYS = ("plan", "server", "scan_site", "scan_time", "scan_needs_you")
+SCAN_KEYS = ("scan_site", "scan_time", "scan_needs_you")
+SITE = re.compile(r"(?=[a-z0-9.-]{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+                  r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
+SCAN_TIME = re.compile(r"[1-9][0-9]{0,11}")
+SCAN_COUNT = re.compile(r"0|[1-9][0-9]{0,5}")
+# ~/.config/siteworthy/welcome: what the person told Figaro (issue #968).
+# Figaro keeps an answer with `siteworthy-mcp --remember <key>=<value>`; the
+# start hooks only read it. Each value has one fixed start line.
+WELCOME = "welcome"
+REMEMBERED = {"reads": ("yes", "no"), "tour": ("shown",)}
+READS = {"yes": "Siteworthy: you said Figaro may read by itself without asking each time.",
+         "no": "Siteworthy: you said Figaro asks before each read."}
+FIRST_CONNECTED = "Siteworthy: first connected session on this computer."
+# ~/.config/siteworthy/waiting: the connections whose last setup check did
+# not confirm access (issue #969). One connection name per line, nothing
+# else. connect.sh writes it; a reader that answers for a name removes that
+# name. A name in it is only compared, never printed.
+WAITING_FILE = "waiting"
+# With more than one site set up (issue #969): fixed text, a connection name
+# that matched NAME, and a number.
+SITES = "Siteworthy: %s is the current site. %s set up on this computer."
+
+
+def plugin_version(root=None):
+    """This plugin's version from its manifest, or None when it cannot be read."""
+    root = root or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(root, ".claude-plugin", "plugin.json"), "rb") as handle:
+            data = handle.read(65537)
+        version = json.loads(data.decode("utf-8")).get("version") if len(data) <= 65536 else None
+    except (OSError, ValueError, AttributeError):
+        return None
+    return version if type(version) is str else None
+
+
+def older_note(release, update, version=None):
+    """One line saying this plugin is older than the server's installed release,
+    with the client's update command; None when it is not older or either side
+    is not known (a server that reports no release gives no note)."""
+    version = plugin_version() if version is None else version
+    match = PLUGIN_VERSION.fullmatch(version or "")
+    if type(release) is not int or isinstance(release, bool) or not 0 < release < 10**9:
+        return None
+    if not match or match.group(1) == "1" or release <= int(match.group(1)):
+        return None
+    return ("Siteworthy plugin " + version + " is older than the server (release "
+            + str(release) + "). Update it: " + update + ".")
+
+
+def voice_hint(values):
+    """One fixed SessionStart hint line for a validated `voice` preference,
+    or None when `voice` is absent."""
+    mode = values.get("voice") if isinstance(values, dict) else None
+    return VOICE_HINTS.get(mode) if type(mode) is str else None
+
+
+def meta_release(result):
+    """The installed release an initialize result reports in _meta, or None."""
+    meta = result.get("_meta") if type(result) is dict else None
+    release = meta.get("siteworthy/installed_release") if type(meta) is dict else None
+    return release if type(release) is int and 0 < release < 10**9 else None
 
 
 def fail(message):
@@ -153,11 +270,15 @@ def private_file(name, directory, limit, part):
     return raw
 
 
-def connection(name=None):
+ANY_CONNECTION = object()
+
+
+def connection(name=None, *, expected=ANY_CONNECTION):
     """Read the single `connection` file, or with a `connections` directory the
     named file (or the one `current` names). The returned values carry the
     connection's name under "name" in the named form. A refusal or missing
-    file after the name is known carries it as `connection_name`."""
+    file after the name is known carries it as `connection_name`. A running
+    proxy can require its original selection before opening a named file."""
     directory = config_directory()
     try:
         try:
@@ -165,6 +286,8 @@ def connection(name=None):
         except FileNotFoundError:
             named = None
         if named is None:
+            if expected is not ANY_CONNECTION and expected is not None:
+                raise Refused("connection changed")
             if name is not None:
                 raise labelled(FileNotFoundError(errno.ENOENT, "no connections directory"),
                                "connections", DIRECTORY)
@@ -188,9 +311,11 @@ def connection(name=None):
                     if not NAME.fullmatch(current):
                         raise Refused("invalid connection name")
                     name = current
+                if expected is not ANY_CONNECTION and expected != name:
+                    raise Refused("connection changed")
                 try:
                     raw = private_file(name, named, 65536, "connections/" + name)
-                    values = parse(raw)
+                    values = parse(raw, name)
                 except (Refused, OSError) as failure:
                     failure.connection_name = name
                     raise
@@ -204,32 +329,61 @@ def connection(name=None):
     return values
 
 
+def replace_private(directory, name, data):
+    """Replace `name` in `directory` atomically with a mode 600 file that holds
+    `data`. A symlink at `name` is replaced, never followed."""
+    temporary = name + ".tmp"
+    try:
+        os.unlink(temporary, dir_fd=directory)
+    except FileNotFoundError:
+        pass
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    except OSError:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        raise
+    os.fsync(directory)
+
+
 def use(name):
     """Make `current` name a connection that reads cleanly, atomically. It
     starts nothing; the MCP server and summary read `current` when they start."""
     connection(name)
     directory = config_directory()
-    temporary = "current.tmp"
     try:
-        try:
-            os.unlink(temporary, dir_fd=directory)
-        except FileNotFoundError:
-            pass
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                     0o600, dir_fd=directory)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, (name + "\n").encode("ascii"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(temporary, "current", src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
+        replace_private(directory, "current", (name + "\n").encode("ascii"))
     finally:
         os.close(directory)
 
 
-def parse(raw):
+_reader_invite = None
+
+
+def invite_module():
+    """Use the matching kit helper only for named invitations, under python -I."""
+    global _reader_invite
+    if _reader_invite is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("siteworthy_reader_invite",
+                                                     os.path.join(os.path.dirname(__file__), "reader_invite.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(module)
+        _reader_invite = module
+    return _reader_invite
+
+
+def parse(raw, name=None):
     values = {}
     for line in raw.decode("utf-8", errors="replace").split("\n"):
         if not line:
@@ -247,6 +401,10 @@ def parse(raw):
             valid = re.fullmatch(COMPONENTS, value)
         elif key == "site_label":
             valid = SITE_LABEL.fullmatch(value)
+        elif key == "voice":
+            valid = value in VOICES
+        elif key == "invite":
+            valid = re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}:[0-9a-f]{64}", value)
         else:
             valid = re.fullmatch("/" + COMPONENTS, value)
         if not valid:
@@ -282,8 +440,499 @@ def parse(raw):
     # A label names the care site; without one there is nothing to name.
     if "site_label" in values and "care_site" not in values:
         invalid("site_label")
+    if "invite" in values or values["host"].lower().rstrip(".").endswith(".siteworthy-invite.invalid"):
+        if "invite" not in values:
+            invalid("invite")
+        try:
+            reader_invite = invite_module()
+        except (ImportError, OSError):
+            invalid("invite")
+        try:
+            reader_invite.verify(values, name)
+        except (OSError, ValueError, reader_invite.Refused, subprocess.SubprocessError):
+            invalid("invite")
     values.setdefault("user", "siteworthy")
     return values
+
+
+def marker_bytes(name):
+    directory = config_directory()
+    try:
+        return private_file(name, directory, 4096, name)
+    finally:
+        os.close(directory)
+
+
+def small_marker(name, valid, *, raw=None):
+    """Read a small marker or parse bytes already read under the writer lock.
+    A refused file is ignored as a whole, so its text can never reach a start line."""
+    if raw is None:
+        try:
+            raw = marker_bytes(name)
+        except (Refused, OSError, ValueError):
+            return {}
+    values = {}
+    try:
+        lines = raw.decode("ascii").split("\n")
+    except UnicodeError:
+        return {}
+    for line in lines:
+        if not line:
+            continue
+        key, separator, value = line.partition("=")
+        if not separator or key in values or not valid(key, value):
+            return {}
+        values[key] = value
+    return values
+
+
+def first_run_marker(*, raw=None):
+    """The validated `first-run` values, or {} when the file is absent or is
+    not exactly the documented shape."""
+    patterns = {"server": NAME, "scan_site": SITE, "scan_time": SCAN_TIME, "scan_needs_you": SCAN_COUNT}
+    values = small_marker(FIRST_RUN, lambda key, value: key in FIRST_RUN_KEYS and bool(
+        (value in PLANS or value == "club-ended") if key == "plan" else patterns[key].fullmatch(value)), raw=raw)
+    if any(key in values for key in SCAN_KEYS) and not all(key in values for key in SCAN_KEYS):
+        return {}
+    if "server" in values and values.get("plan") != "club":
+        return {}
+    return values
+
+
+def locked_first_run(directory):
+    """For writers holding the directory lock. Never overwrite a refused marker."""
+    try:
+        raw = private_file(FIRST_RUN, directory, 4096, FIRST_RUN)
+    except FileNotFoundError:
+        return {}
+    values = first_run_marker(raw=raw)
+    if raw.strip(b"\n") and not values:
+        raise Refused("cannot change an invalid first-run file")
+    return values
+
+
+def welcome_memory(directory=None):
+    """Return the saved preferences, {} if absent, or None if unsafe or invalid."""
+    try:
+        raw = marker_bytes(WELCOME) if directory is None else private_file(WELCOME, directory, 4096, WELCOME)
+    except FileNotFoundError:
+        return {}
+    except (Refused, OSError, ValueError):
+        return None
+    return small_marker(WELCOME, lambda key, value: key in REMEMBERED and value in REMEMBERED[key],
+                        raw=raw) or None
+
+
+def memory_lines(memory, connected):
+    """The fixed start lines that tell Figaro what it remembers. Nothing is
+    said for a question not asked yet; Figaro asks it once."""
+    lines = []
+    if memory.get("reads") in READS:
+        lines.append(READS[memory["reads"]])
+    if connected and memory.get("tour") != "shown":
+        lines.append(FIRST_CONNECTED)
+    return lines
+
+
+def remember(setting):
+    """Keep one answer in ~/.config/siteworthy/welcome, atomically, with the
+    connection file's rules. Only the closed settings in REMEMBERED are kept.
+    The directory is made with mode 700 when it does not exist yet."""
+    key, _, value = setting.partition("=")
+    if value not in REMEMBERED.get(key, ()):
+        fail("unsupported launcher arguments")
+    home = os.environ.get("HOME", "")
+    if not os.path.isabs(home):
+        fail(UNSAFE + ": HOME is not an absolute path")
+    path = os.path.join(home, ".config/siteworthy")
+    try:
+        if not os.path.lexists(path):
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                pass  # Another writer won creation. Validate its directory below.
+        directory = config_directory()
+    except Refused as refusal:
+        fail(str(refusal))
+    except (OSError, ValueError):
+        fail(UNSAFE)
+    try:
+        # A concurrent tour must not overwrite a new read choice.
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        memory = welcome_memory(directory)
+        if memory is None:
+            if key != "reads":
+                fail("cannot save the tour until you choose reads=yes or reads=no")
+            memory = {}
+        memory[key] = value
+        text = "".join(k + "=" + memory[k] + "\n" for k in sorted(memory))
+        replace_private(directory, WELCOME, text.encode("ascii"))
+    except OSError:
+        fail("cannot keep the answer in ~/.config/siteworthy/welcome")
+    finally:
+        os.close(directory)
+
+
+_daily_week = None
+
+
+def week_module():
+    """Keep the reader and offline start independent of network and account client code."""
+    global _daily_week
+    if _daily_week is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("siteworthy_daily_week",
+                                                     os.path.join(os.path.dirname(__file__), "daily_week.py"))
+        module = importlib.util.module_from_spec(spec)
+        sys.dont_write_bytecode = True
+        spec.loader.exec_module(module)
+        _daily_week = module
+    return _daily_week
+
+
+week_files = SimpleNamespace(config_directory=config_directory, private_file=private_file, SITE=SITE, Refused=Refused)
+
+
+def claim_line(filename, signal, directory_for=config_directory):
+    """Only one local session can claim a particular optional post-report line."""
+    try:
+        directory = directory_for()
+    except (OSError, Refused, ValueError):
+        return
+    try:
+        fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        os.close(fd)
+        os.fsync(directory)
+    except OSError:
+        return
+    finally:
+        os.close(directory)
+    print(signal)
+
+
+def waiting_names():
+    """The connection names in `waiting`, or an empty set when the file is
+    absent or breaks any rule: one name of the NAME shape on each line, every
+    line ending in a newline, no repeats, ASCII, at most 4 KiB, and the
+    connection file's rules. A refused file is ignored as a whole."""
+    try:
+        directory = config_directory()
+    except (Refused, OSError, ValueError):
+        return frozenset()
+    try:
+        raw = private_file(WAITING_FILE, directory, 4096, WAITING_FILE)
+    except (Refused, OSError, ValueError):
+        return frozenset()
+    finally:
+        os.close(directory)
+    try:
+        lines = raw.decode("ascii").split("\n")
+    except UnicodeError:
+        return frozenset()
+    if lines.pop() != "" or len(set(lines)) != len(lines):
+        return frozenset()
+    if not all(NAME.fullmatch(line) for line in lines):
+        return frozenset()
+    return frozenset(lines)
+
+
+def accepted(name):
+    """A reader answered for `name`, so its key is accepted: drop the name
+    from `waiting`, and remove the file when no name is left. It writes only
+    after an answer and only when the file lists that name. A failure is
+    ignored and changes no output. connect.sh records named connections
+    only, and the record is opened only when it exists, so a connected
+    session with no record reads no file beyond its connection."""
+    if name is None:
+        return
+    try:
+        directory = config_directory()
+    except (Refused, OSError, ValueError):
+        return
+    lock = None
+    try:
+        try:
+            os.stat(WAITING_FILE, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        # Serialize the whole read and removal with connect.sh, including
+        # the last-name unlink. On contention a later answer can clear it.
+        lock = os.open(os.environ["HOME"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        names = waiting_names()
+        if name not in names:
+            return
+        rest = sorted(names - {name})
+        if rest:
+            replace_private(directory, WAITING_FILE, "".join(n + "\n" for n in rest).encode("ascii"))
+        else:
+            os.unlink(WAITING_FILE, dir_fd=directory)
+    except OSError:
+        pass
+    finally:
+        if lock is not None:
+            os.close(lock)
+        os.close(directory)
+
+
+def other_sites(name):
+    """How many other connections `connections/` holds beside `name`: entries
+    whose names are connection names and that are regular files. Nothing is
+    read from them."""
+    try:
+        directory = config_directory()
+    except (Refused, OSError, ValueError):
+        return 0
+    try:
+        named = private_directory("connections", directory, "connections")
+    except (Refused, OSError, ValueError):
+        return 0
+    finally:
+        os.close(directory)
+    try:
+        others = 0
+        for entry in os.listdir(named):
+            if entry == name or not NAME.fullmatch(entry):
+                continue
+            try:
+                if stat.S_ISREG(os.stat(entry, dir_fd=named, follow_symlinks=False).st_mode):
+                    others += 1
+            except OSError:
+                continue
+        return others
+    except OSError:
+        return 0
+    finally:
+        os.close(named)
+
+
+def sites_line(name):
+    """The start line for more than one site, or None for one site."""
+    others = other_sites(name) if name else 0
+    if not others:
+        return None
+    return SITES % (name, "1 other site is" if others == 1 else "%d other sites are" % others)
+
+
+def first_run_lines(marker, now=None):
+    """The start lines with no connection: Member, Scanned or New. A Member
+    line says the plan and what is not done yet; an earlier free scan follows
+    it, so a sign-in never hides the scan."""
+    scan = scan_fact(marker, now)
+    if "plan" not in marker:
+        return [NEW] if scan is None else ["Siteworthy: " + scan + " Ask Figaro about this scan."]
+    if marker["plan"] == "club-ended":
+        line = ENDED
+    elif marker["plan"] != "club":
+        line = MEMBER % PLANS[marker["plan"]]
+    else:
+        line = CLUB_SERVER % marker["server"] if "server" in marker else CLUB_NO_SERVER
+    return [line] + ([] if scan is None else [KEPT_SCAN + scan])
+
+
+def newest_scan(marker):
+    """Use saved counts for a strictly newer scan. On ties or unreadable
+    memory, keep the marker alone. Never combine facts from two scans."""
+    # The launcher runs `python3 -I`, which leaves this directory out of
+    # sys.path. Load the sibling module from here and write no bytecode
+    # into the plugin tree.
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    sys.dont_write_bytecode = True
+    try:
+        # Run as a script, this file is `__main__`; scan_memory imports
+        # `summary` again, so its Refused is that module's class.
+        from scan_memory import Refused as MemoryRefused, latest_for_start
+    except ImportError:
+        return marker
+    try:
+        latest = latest_for_start()
+    except (MemoryRefused, Refused, OSError, ValueError, TypeError, KeyError):
+        return marker
+    if not latest:
+        return marker
+    site, stamp, counts, all_groups = latest
+    if "scan_time" in marker and int(marker["scan_time"]) >= stamp:
+        return marker
+    return {"scan_site": site, "scan_time": stamp, "counts": counts, "all_groups": all_groups}
+
+
+def saved_findings(marker, dated):
+    """Summarize only the checks on file, without a verdict about the site now."""
+    if "counts" not in marker:
+        # The legacy marker counts problems but says nothing about unanswered checks.
+        n = int(marker["scan_needs_you"])
+        return ("The saved count does not say if every check finished." if n == 0 else
+                "1 thing needed you." if n == 1 else "%d things needed you." % n)
+    counts = marker["counts"]
+    parts = []
+    for mark, one, many in (("●", "check failed", "checks failed"),
+                            ("◐", "check needed you", "checks needed you"),
+                            ("◌", "check was unknown", "checks were unknown")):
+        n = counts[mark]
+        if n:
+            parts.append("%d %s." % (n, one if n == 1 else many))
+    if not marker["all_groups"]:
+        parts.append("Some groups had no saved results.")
+    if parts:
+        return " ".join(parts)
+    if not dated:
+        return "The saved date is in the future."
+    return "All %d saved checks passed." % counts["○"]
+
+
+def scan_fact(marker, now=None):
+    """`<site> was checked <age>. <found>.`, or None with no scan kept. The
+    newer of the marker's scan and the scan client's memory (issue #980) is
+    said."""
+    marker = newest_scan(marker)
+    if "scan_site" not in marker:
+        return None
+    age = int(time.time() if now is None else now) - int(marker["scan_time"])
+    days = age // 86400
+    if age < 0:
+        when = "at an unknown time"
+    elif days < 1:
+        when = "less than 1 day ago"
+    else:
+        when = "%d day%s ago" % (days, "" if days == 1 else "s")
+    return marker["scan_site"] + " was checked " + when + ". " + saved_findings(marker, age >= 0)
+
+
+def rejoin_hint():
+    """Give Figaro the optional rejoin line once per computer, even across sessions."""
+    if first_run_marker().get("plan") != "club-ended":
+        return
+    try:
+        directory = config_directory()
+        try:
+            fd = os.open("rejoin-shown", os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                         0o600, dir_fd=directory)
+            os.close(fd)
+        finally:
+            os.close(directory)
+    except (Refused, OSError):
+        # No durable claim, no pitch. A failed write never blocks help.
+        return
+    print("To rejoin, open your account at https://account.siteworthy.dev and choose the Club.")
+
+
+def from_invite(values):
+    """True for a connection connect.sh wrote, with the reader key it made."""
+    if "invite" in values:
+        return True  # parse already checked this server's alias and both keys
+    if values.get("host") != INVITE_HOST:
+        return False
+    try:
+        return stat.S_ISREG(os.lstat(os.path.join(os.environ.get("HOME", ""), INVITE_KEY)).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def start(update=CLAUDE_UPDATE, memory=False):
+    """Print the session's start lines for one of the five first-run states.
+    Only a connection that reads cleanly starts ssh; every other state is
+    decided from local files and prints fixed lines. With `memory`, the start
+    hooks of Claude Code and Antigravity add the sites line (issue #969) and
+    what Figaro remembers (issue #968). A saved no or an unusable preference
+    file skips their status read. The Hermes note uses `--summary` independently."""
+    marker = first_run_marker() if memory else None
+    remembered = welcome_memory() if memory else {}
+    ended = marker is not None and marker.get("plan") == "club-ended"
+    if ended:
+        print(ENDED)
+    skip_status = remembered is None or remembered.get("reads") == "no"
+    connected, name = state_lines(update, marker, session_start=memory, skip_status=skip_status)
+    if memory:
+        line = sites_line(name)
+        if line:
+            print(line)
+        for line in memory_lines(remembered or {}, connected):
+            print(line)
+
+
+def state_lines(update, marker=None, *, session_start=False, skip_status=False):
+    """Print one state's lines. Returns whether a reader answered (Connected)
+    and the named connection's name, or None."""
+    try:
+        values = connection()
+    except FileNotFoundError as missing:
+        if getattr(missing, "connection_name", None):
+            # `current` names a file that is not there: a refusal, not a first run.
+            print("Siteworthy: not connected: connection file refused ("
+                  + getattr(missing, "unsafe", UNSAFE) + ")")
+            print(REFUSED_NEXT)
+            return False, None
+        given = marker
+        marker = first_run_marker() if given is None else given
+        week_line = week_module().start_line(week_files, marker) if os.environ.get("SITEWORTHY_SCAN_URL") else None
+        if week_line:
+            print(week_line)
+            return False, None
+        for line in first_run_lines(marker):
+            if given is None or line != ENDED:
+                print(line)
+        return False, None
+    except Refused as refusal:
+        print("Siteworthy: not connected: connection file refused (" + str(refusal) + ")")
+        print(REFUSED_NEXT)
+        return False, None
+    except (OSError, ValueError, UnicodeError):
+        print("Siteworthy: not connected: connection file refused (" + UNSAFE + ")")
+        print(REFUSED_NEXT)
+        return False, None
+    name = values.get("name")
+    if skip_status:
+        # The local selection alone cannot confirm access or finish the tour.
+        prefix = "Siteworthy" + (" (" + name + ")" if name else "")
+        print(prefix + ": status not checked. Ask Figaro to check it.")
+        connected = False
+    else:
+        connected = status_summary(ssh_argv(values, is_summary=True), name, update,
+                                   waiting=lambda: is_waiting(values), session_start=session_start)
+        if connected:
+            accepted(name)
+    hint = voice_hint(values)
+    if hint:
+        print(hint)
+    return connected, name
+
+
+def is_waiting(values):
+    """True when connect.sh could not confirm access to this connection:
+    its name is in `waiting`, and it is connect.sh's connection with its key."""
+    return values.get("name") in waiting_names() and from_invite(values)
+
+
+def refused_while_waiting(values=None):
+    """For the console proxy (issue #969): True when the current connection is
+    recorded as waiting and one handshake is refused at once (ssh exit 255
+    before the deadline). A handshake that answers clears the record. ssh
+    starts only while the record lists the current connection."""
+    if values is None:
+        try:
+            values = connection()
+        except (OSError, Refused, ValueError, UnicodeError):
+            return False
+    if not is_waiting(values):
+        return False
+    code, output, failure = exchange(ssh_argv(values), CHECK_REQUESTS)
+    if failure is None and code == 255:
+        return True
+    if failure is None and code == 0 and type(handshake(output)) is tuple:
+        accepted(values["name"])
+    return False
 
 
 class Interrupted(KeyboardInterrupt):
@@ -363,11 +1012,49 @@ def collected(data):
     return text(data["reader_clock_status"]) == "ok"
 
 
+def partial_inventory(freshness, care):
+    # The reader repeats a host collection failure on both tools. Match just
+    # the independent containerd comparison and an explicit empty declaration.
+    # Restrict both projections to their host fields. A selection, receipt,
+    # scoped answer or other evidence needs the full reader.
+    common = {"notice", "observed_at", "reader_clock_status", "failures", "failures_omitted"}
+    if (set(freshness) - common - {"age_seconds", "stale"}
+            or set(care) - common - {"care_status", "care_expectations", "receipt_log"}
+            or freshness["stale"] or not 0 <= freshness["age_seconds"] <= 86400):
+        return False
+    for data in (freshness, care):
+        if (data.get("failures") != [{"source": "host-service-image", "class": "refused"}]
+                or count(data.get("failures_omitted", 0), 10 ** 6)
+                or data["reader_clock_status"] != "ok"):
+            return False
+    observed = text(freshness["observed_at"])
+    if (observed != care["observed_at"] or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,9})?Z", observed)):
+        return False
+    datetime.datetime.strptime(observed[:19], "%Y-%m-%dT%H:%M:%S")
+    return (len(care["care_status"]) == 3 and care["care_expectations"] is None
+            and care["receipt_log"] is None)
+
+
+def server_label(replies):
+    """A host reader's display name, independent of the local connection."""
+    if any({"evidence_scope", "selected_container_count"}.intersection(replies[i]["structuredContent"]) for i in (2, 3)):
+        return None
+    meta = replies[1].get("_meta")
+    member = meta.get("siteworthy/server_label") if type(meta) is dict else None
+    if (type(member) is not dict or set(member) != {"notice", "untrusted_label"}
+            or type(member["notice"]) is not str):
+        return None
+    label = member["untrusted_label"]
+    if type(label) is str and len(label) <= 64 and all(SITE_LABEL.fullmatch(word) for word in label.split(" ")):
+        return label
+    return None
+
+
 def mcp_hint(output):
-    """Return (word, line) from a forced-command reader's three replies, or
-    None when the output is not exactly those replies. Only the reader's own
-    fields are used, never this machine's clock, and only fixed words and
-    numbers reach the line."""
+    """Return (word, line, optional release, optional server name) from a forced
+    reader's three replies. Keep the two status lines independent of both
+    hints and of this machine's clock."""
     try:
         lines = output.split(b"\n")
         if lines.pop() != b"":
@@ -386,13 +1073,21 @@ def mcp_hint(output):
         init = replies[1]
         if init.get("protocolVersion") != PROTOCOL or section(init["serverInfo"]).get("name") != "siteworthy":
             return None
+        hint = mcp_status(replies)
+        return hint + (meta_release(init), server_label(replies)) if hint else None
+    except (KeyError, ValueError, RecursionError):
+        return None
+
+
+def mcp_status(replies):
+    """Read the two observations independently of the optional release hint."""
+    try:
         data = []
         for ident in (2, 3):
             if replies[ident].get("isError", False) is not False:
                 return None
             data.append(section(replies[ident]["structuredContent"]))
         freshness, care = data
-        clock = collected(freshness) & collected(care)
         stale = freshness["stale"]
         age = freshness["age_seconds"]
         if (type(stale) is not bool or type(age) not in (int, float)
@@ -406,12 +1101,16 @@ def mcp_hint(output):
         availability = text(status["availability"])
         expected = count(status["expectations"], 10 ** 6)
         fresh = count(status["fresh_success"], expected)
+        if availability == "not_configured" and expected == 0 and partial_inventory(freshness, care):
+            return "needs attention", ("partial snapshot " + human_age(age)
+                                       + " · containerd comparison refused · care not declared")
+        clock = collected(freshness) & collected(care)
         if availability == "not_configured":
             # Not declared means nothing declared: any expectation beside it
             # is a payload this hint does not understand.
             if expected != 0 or care.get("care_expectations") is not None:
                 return None
-            care_ok, care_words = True, "care not declared"
+            word, care_words = "inventory only", "care not declared"
         else:
             summary = care.get("care_expectations")
             summary = {} if summary is None else section(summary)
@@ -441,11 +1140,13 @@ def mcp_hint(output):
                        and expected > 0 and fresh == expected
                        and len(states) == expected
                        and all(state == "fresh-success" for state in states))
+            word = "care ok" if care_ok else "needs attention"
             care_words = "care %d of %d fresh · source integrity %s" % (
                 fresh, expected, "verified" if verified else "not verified")
     except (KeyError, ValueError, RecursionError):
         return None
-    word = "ok" if clock and not stale and care_ok else "needs attention"
+    if not clock or stale:
+        word = "needs attention"
     if not clock:
         snapshot = "age not established (reader clock)"
     elif stale:
@@ -521,11 +1222,14 @@ def exchange(argv, requests):
     return code, output, failure
 
 
-def status_summary(argv, name=None):
+def status_summary(argv, name=None, update=CLAUDE_UPDATE, waiting=None, session_start=False):
+    """Print the Connected lines; return True when the reader answered.
+    `waiting` is asked only after ssh refused at once, so the waiting record
+    is read only then."""
     # A named connection is shown on the first line, so a person looking
     # after two sites always sees which one this is.
     prefix = "Siteworthy" + (" (" + name + ")" if name else "") + ": "
-    code, output, _ = exchange(argv, MCP_REQUESTS)
+    code, output, failure = exchange(argv, MCP_REQUESTS)
     words = {0: "ok", 1: "unreadable", 2: "misconfigured",
              3: "needs attention", 4: "busy"}
     report = output.split(b"\n", 1)[0] == STATUS_HEADER
@@ -534,10 +1238,27 @@ def status_summary(argv, name=None):
         print(prefix + hint[0])
         if printable(hint[1]) and MCP_LINE.fullmatch(hint[1]):
             print(hint[1])
-        return
+        # SessionStart can offer a private-kit update without another read. Preserve
+        # the forced reader's exact --summary lines for the Hermes morning check.
+        if session_start:
+            if hint[3]:
+                print('Reader reports server label "' + hint[3] + '".')
+            note = older_note(hint[2], update)
+            if note:
+                print(note)
+        return True
     word = words.get(code, "unreachable")
     if code in words and not report:
         word = "unreadable"
+    if word == "unreachable":
+        # Exit 255 can also mean a host key mismatch or a network failure.
+        # The record says only that setup did not confirm access.
+        if code == 255 and failure is None and waiting is not None and waiting():
+            print(prefix + WAITING)
+        else:
+            print(prefix + word)
+            print(UNREACHABLE_NEXT)
+        return False
     print(prefix + word)
     if report and code in words:
         # The report's second line is the Summary title and its third the
@@ -547,13 +1268,21 @@ def status_summary(argv, name=None):
         line = lines[2] if len(lines) > 2 and lines[1] == "Summary" else ""
         if printable(line) and SUMMARY_LINE.fullmatch(line):
             print(line)
+        # The report's last section, when the server runs from an installed
+        # release, is "Release" and one "Installed release: N" line.
+        release = RELEASE_LINE.fullmatch(lines[-2]) if len(lines) > 3 and lines[-3] == "Release" and lines[-1] == "" else None
+        note = older_note(int(release.group(1)), update) if release else None
+        if note:
+            print(note)
+    return True
 
 
 def handshake(output):
     """Return the verdict for exactly two replies, to initialize (id 1) and
     tools/list (id 2), or None when the output is not a Siteworthy server's.
-    Only the version label is taken from the server, and only when it
-    matches VERSION."""
+    A connected verdict comes with the installed release the server reports
+    (or None). Only the version label and that release are taken from the
+    server, and the label only when it matches VERSION."""
     try:
         lines = output.split(b"\n")
         if lines.pop() != b"":
@@ -586,7 +1315,7 @@ def handshake(output):
     version = server["version"]
     if not VERSION.fullmatch(version):
         version = "(version not shown)"
-    return "connected · siteworthy " + version + " · protocol " + PROTOCOL
+    return "connected · siteworthy " + version + " · protocol " + PROTOCOL, meta_release(init)
 
 
 def named(verdict, name):
@@ -611,18 +1340,94 @@ def check(argv, name=None):
         verdict = "not connected: not a Siteworthy server"
     else:
         verdict = handshake(output) or "not connected: not a Siteworthy server"
+    verdict, release = verdict if type(verdict) is tuple else (verdict, None)
     print(named(verdict, name))
+    for client, update in (
+        ("Claude Code", CLAUDE_UPDATE),
+        ("ChatGPT or Codex", CODEX_UPDATE),
+        ("Antigravity", ANTIGRAVITY_UPDATE),
+        ("Gemini CLI", GEMINI_UPDATE),
+    ):
+        note = older_note(release, update)
+        if note:
+            print("In " + client + ": " + note)
     return 0 if verdict.startswith("connected ") else 1
+
+
+def ssh_argv(values, is_summary=False):
+    """Build the hardened SSH argv for `siteworthy mcp` or `siteworthy status`."""
+    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
+            "-o", "ControlMaster=no", "-o", "ControlPath=none",
+            "-o", "RemoteCommand=none", "-o", "RequestTTY=no",
+            "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
+            "--", values["user"] + "@" + values["host"], "siteworthy",
+            "status" if is_summary else "mcp", "--state-dir", values["state_dir"]]
+    if "invite" in values or (values["host"] == INVITE_HOST and values["user"] == "siteworthy-club-reader"):
+        # Also pin the Club reader to the run-card home. OpenSSH can use
+        # the login account's config even when HOME points somewhere else.
+        suffix = "-" + values["invite"].split(":")[0] if "invite" in values else ""
+        settings = os.path.join(os.environ["HOME"], ".config/siteworthy/ssh-agency-reader" + suffix + ".conf")
+        argv[1:1] = ["-F", settings, "-o", "CertificateFile=none"]
+    for key in KEYS[3:]:
+        if key in LOCAL_KEYS:
+            continue
+        if key in values and not (is_summary and key == "site_label"):
+            argv.extend(["--" + key.replace("_", "-"), values[key]])
+    return argv
 
 
 def main():
     args = sys.argv[1:]
+    if args in (["--sign-in"], ["--sign-in-finish"], ["--membership"]):
+        # Club membership is its own module (membership.py). Nothing in this
+        # file reads the membership token: status, check and the MCP session
+        # work the same without it.
+        here = os.path.dirname(os.path.abspath(__file__))
+        os.execv(sys.executable, [sys.executable, "-I", os.path.join(here, "membership.py")] + args)
+    if args[:1] in (["--tools"], ["--tools-remember"]):
+        # Which other site tools the AI clients have is its own module
+        # (installed_tools.py). It reads client settings, never a connection.
+        here = os.path.dirname(os.path.abspath(__file__))
+        os.execv(sys.executable, [sys.executable, "-I", os.path.join(here, "installed_tools.py")] + args)
     name = None
     if len(args) == 2 and args[0] in ("--check", "--use"):
         if not NAME.fullmatch(args[1]):
             fail("invalid connection name")
         name = args[1]
-    elif args not in ([], ["--dry-run"], ["--summary"], ["--check"]):
+    elif args == ["--current"]:
+        # Local selection only. No handshake, settings change or host details.
+        try:
+            selected = connection().get("name")
+        except (OSError, Refused, ValueError):
+            fail("cannot verify current connection")
+        print("next session: " + (selected or "single connection") + " (local selection only)")
+        return 0
+    elif args == ["--rejoin-hint"]:
+        rejoin_hint()
+        return 0
+    elif args == ["--claim-rating-line"]:
+        claim_line("rating-shown", "show rating line")
+        return 0
+    elif args == ["--claim-daily-offer"]:
+        try:
+            week_module().origin()
+        except ValueError:
+            return 0
+        claim_line("daily-offer-shown", "offer daily check", lambda: week_module().marker_directory(week_files))
+        return 0
+    elif args == ["--connect-week"]:
+        return week_module().connect_week(week_files)
+    elif args == ["--week"]:
+        print(week_module().week_answer(week_module().public_week(week_files, visit=True)))
+        return 0
+    elif len(args) == 3 and args[0] == "--daily-email":
+        return week_module().request_email(week_files, args[1], args[2])
+    elif len(args) == 2 and args[0] == "--remember":
+        remember(args[1])
+        return 0
+    elif args not in ([], ["--dry-run"], ["--summary"], ["--start"], ["--check"]):
         fail("unsupported launcher arguments")
     if args[:1] == ["--use"]:
         try:
@@ -634,6 +1439,9 @@ def main():
         except (OSError, ValueError, UnicodeError):
             fail(UNSAFE)
         print("current connection: " + name + " (from the next session or MCP server start)")
+        return 0
+    if args in (["--summary"], ["--start"]):
+        start(memory=args == ["--start"])
         return 0
     checking = args[:1] == ["--check"]
     try:
@@ -656,24 +1464,14 @@ def main():
             return 1
         fail(UNSAFE)
     name = values.get("name")
-    summary = sys.argv[1:] == ["--summary"]
-    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=2",
-            "-o", "ControlMaster=no", "-o", "ControlPath=none",
-            "-o", "RemoteCommand=none", "-o", "RequestTTY=no",
-            "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
-            "--", values["user"] + "@" + values["host"], "siteworthy",
-            "status" if summary else "mcp", "--state-dir", values["state_dir"]]
-    for key in KEYS[3:]:
-        if key in values and not (summary and key == "site_label"):
-            argv.extend(["--" + key.replace("_", "-"), values[key]])
+    argv = ssh_argv(values)
     if sys.argv[1:] == ["--dry-run"]:
         print("\n".join(argv))
-    elif summary:
-        status_summary(argv, name)
     elif checking:
-        return check(argv, name)
+        verdict = check(argv, name)
+        if verdict == 0:
+            accepted(name)
+        return verdict
     else:
         try:
             os.execvp(argv[0], argv)
