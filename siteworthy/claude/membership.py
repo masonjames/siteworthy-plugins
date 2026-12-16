@@ -320,7 +320,7 @@ def request(path, body=None, token=None):
 
 def unavailable(label="sign-in"):
     print(f"Siteworthy {label}: this plugin cannot verify Club membership. "
-          "Use a signed Siteworthy kit that supports Club sign-in. Existing reader access is separate.")
+          "Club sign-in is unavailable in this build. If scan_site is available, you can still request a public scan. Existing reader access is separate.")
     return 1
 
 

@@ -484,7 +484,7 @@ export function freshnessWord(f: Freshness | undefined, error: string): Word {
   return f.stale ? 'stale' : 'ok'
 }
 export const OPEN_HINT = ' · /siteworthy opens the console'
-const REFUSAL_NEXT = 'Ask the host operator to check access for this comparison.'
+const REFUSAL_NEXT = 'Ask the host operator to check for a reason recorded locally at that time. Keep the collector’s protections on.'
 export function statusLine(f: Freshness | undefined, error: string, throttled = false, current = true): string {
   const w = freshnessWord(f, error)
   const m = mark(w).t.trim()

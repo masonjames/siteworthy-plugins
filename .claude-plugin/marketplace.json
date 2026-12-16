@@ -4,14 +4,14 @@
     "name": "Mason James"
   },
   "metadata": {
-    "description": "Siteworthy: scan and care for your sites from your AI. The free public scan is planned.",
-    "version": "0.21.0"
+    "description": "Check a public website for free or review saved care records with an agency invite.",
+    "version": "0.23.0"
   },
   "plugins": [
     {
       "name": "siteworthy",
       "source": "./siteworthy",
-      "description": "Siteworthy: scan and care for your sites from your AI. The free security scan with PageSpeed results is planned. In the beta, invited teams can read saved WordPress hosting inventory. Where site care is configured, check records of backups and updates."
+      "description": "Ask Figaro to check a public website for free. See security, speed, accessibility and SEO findings. Invited teams can also read saved hosting inventory and review backup and restore evidence."
     },
     {
       "name": "siteworthy-console",

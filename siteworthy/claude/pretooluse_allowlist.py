@@ -2,6 +2,7 @@
 """Fixed decisions for Siteworthy snapshot readers; no shell classification."""
 
 import json
+import os
 import sys
 
 PREFIX = "mcp__plugin_siteworthy_siteworthy__"
@@ -45,7 +46,7 @@ def main():
     if not isinstance(name, str) or not name.startswith(PREFIX):
         return
     tool = name[len(PREFIX):]
-    if tool not in TOOLS and tool != N6C_CARE_EVENTS:
+    if tool not in TOOLS and tool not in (N6C_CARE_EVENTS, "console_open"):
         decision("deny", "unknown Siteworthy tool")
         return
     arguments = event.get("tool_input")
@@ -60,6 +61,9 @@ def main():
             return
     elif not isinstance(arguments, dict) or not arguments.keys() <= {"_meta"}:
         decision("deny", "Siteworthy tools take no arguments")
+        return
+    if tool == "console_open" and os.environ.get("SITEWORTHY_SCAN_URL"):
+        # A separately linked week may involve a service request. Defer to the client.
         return
     decision("allow", "read-only Siteworthy tool")
 

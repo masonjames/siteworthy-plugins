@@ -109,25 +109,22 @@ def operate(action, value=None):
     try:
         # Readers see either complete version. Writers serialize on the private directory
         # itself, which is stable across replacement of the data file.
-        if action != "list":
+        if action not in ("list", "previous"):
             fcntl.flock(directory, fcntl.LOCK_EX)
         entries = read(directory)
-        changes = None
+        # The UI needs the exact prior observation. A mark alone cannot
+        # establish a fix. Comparison evidence stays in the scan process.
+        if action == "previous" and valid_site(value):
+            return {"sites": public(entries), "previous": next((e for e in entries if e["site"] == value), None)}
+        previous = None
         if action == "remember":
             item = checked(value)
             previous = next((e for e in entries if e["site"] == item["site"]), None)
             if previous and item["time"] < previous["time"]:
-                return {"sites": public(entries), "older": True}
+                return {"sites": public(entries), "older": True, "previous": previous}
             # A cached or same-second result cannot establish a change.
             if previous and item["time"] == previous["time"]:
-                return {"sites": public(entries), "changes": None}
-            if previous:
-                old, new = previous["findings"], item["findings"]
-                attention = {k for k, v in old.items() if v in ("◐", "●")}
-                current = {k for k, v in new.items() if v in ("◐", "●")}
-                changes = {"fixed": sorted(k for k in attention if new.get(k) == "○"),
-                           "new": sorted(current - attention), "unchanged": sorted(current & attention),
-                           "not_checked": sorted(k for k in attention if new.get(k) in (None, "◌"))}
+                return {"sites": public(entries), "previous": previous}
             entries = sorted([item] + [e for e in entries if e["site"] != item["site"]],
                              key=lambda e: e["time"], reverse=True)[:3]
             write(directory, entries)
@@ -144,7 +141,7 @@ def operate(action, value=None):
             entries = kept
         elif action != "list":
             raise ValueError()
-        return {"sites": public(entries), "changes": changes}
+        return {"sites": public(entries), "previous": previous}
     finally:
         os.close(directory)
 

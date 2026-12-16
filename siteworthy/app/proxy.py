@@ -170,13 +170,23 @@ def page():
         return handle.read()
 
 
+def console_tool():
+    if not os.environ.get("SITEWORTHY_SCAN_URL"):
+        return TOOL
+    return dict(TOOL, annotations=dict(TOOL["annotations"], openWorldHint=True),
+                description=TOOL["description"] + " Also checks the configured service for a separately linked week.")
+
+
 def console_result(base):
+    # A default endpoint for explicit scans does not opt the console into week reads.
     if not os.environ.get("SITEWORTHY_SCAN_URL"):
         return base
     week = summary.week_module().public_week(summary.week_files)
     if week is None:
         return base
-    return dict(base, structuredContent=dict(base["structuredContent"], week=week))
+    text = base["content"][0]["text"].removesuffix(" Nothing is read or changed.")
+    return dict(base, content=[{"type": "text", "text": text + " A separate check for your linked week was attempted."}],
+                structuredContent=dict(base["structuredContent"], week=week))
 
 
 def local(message, read_page=page):
@@ -242,7 +252,7 @@ def alone(message, read_page=page, connection="none"):
                            "serverInfo": {"name": "siteworthy", "version": summary.plugin_version() or "unknown"},
                            "instructions": instructions}}
     if method == "tools/list":
-        return {"result": {"tools": [dict(TOOL, description=INVALID) if connection == "invalid" else TOOL]}}
+        return {"result": {"tools": [dict(TOOL, description=INVALID) if connection == "invalid" else console_tool()]}}
     if method == "ping":
         return {"result": {}}
     return {"error": {"code": -32601, "message": "Method not found"}}
@@ -275,16 +285,39 @@ def unreachable_tools(reason=UNREACHABLE):
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
             "_meta": {"securitySchemes": NOAUTH},
         })
-    tools.append(TOOL)
+    tools.append(console_tool())
     return tools
 
 
-def unreachable_reply(message, read_page=page, changed=False):
+CONNECTION_ERRORS = {
+    "timeout": "The server connection timed out. Check your network and VPN before trying again.",
+    "host-key-or-auth-refused": "SSH refused the host identity or sign-in. Ask the server owner to verify access. Keep the existing host key.",
+    "network-unreachable": "The network route is unavailable. Check your network and Tailscale connection.",
+    "config-invalid": "SSH could not use its configuration. Ask the server owner to check your setup.",
+    "unknown": UNREACHABLE,
+}
+
+
+def connection_error(raw):
+    """Only classify fixed SSH diagnostics. Never surface hostnames or stderr."""
+    text = raw.lower()
+    for reason, fragments in (
+            ("host-key-or-auth-refused", (b"host key verification failed", b"remote host identification has changed",
+                                          b"permission denied (", b"strict checking")),
+            ("config-invalid", (b"bad configuration option", b"bad owner or permissions", b"bad stdio forwarding")),
+            ("timeout", (b"timed out", b"connection timeout")),
+            ("network-unreachable", (b"no route to host", b"network is unreachable", b"could not resolve hostname"))):
+        if any(v in text for v in fragments):
+            return reason
+    return "unknown"
+
+
+def unreachable_reply(message, read_page=page, changed=False, failure="unknown"):
     """The JSON-RPC reply when the SSH reader stayed unreachable across all retries, or None for notifications."""
     if not isinstance(message, dict) or "id" not in message:
         return None
     method = message.get("method")
-    reason = CHANGED if changed else UNREACHABLE
+    reason = CHANGED if changed else CONNECTION_ERRORS[failure]
     if method == "initialize":
         body = {
             "result": {
@@ -306,17 +339,226 @@ def unreachable_reply(message, read_page=page, changed=False):
         elif changed:
             body = {"result": changed_result()}
         else:
-            body = {"result": {"content": [{"type": "text", "text": UNREACHABLE}], "isError": True}}
+            body = {"result": {"content": [{"type": "text", "text": reason}], "isError": True,
+                           "structuredContent": {"connectionError": failure}}}
     else:
         body = local(message, read_page) or {"error": {"code": -32601, "message": "Method not found"}}
     return {"jsonrpc": "2.0", "id": message["id"], **body}
 
 
 def update_command():
-    """The update command an older-plugin note names. Only Antigravity's own
-    mcp_config.json sets SITEWORTHY_CLIENT; every other client that starts this
-    proxy is ChatGPT or Codex."""
-    return summary.ANTIGRAVITY_UPDATE if os.environ.get("SITEWORTHY_CLIENT") == "antigravity" else summary.CODEX_UPDATE
+    return {"antigravity": summary.ANTIGRAVITY_UPDATE, "claude": summary.CLAUDE_UPDATE,
+            "gemini": summary.GEMINI_UPDATE}.get(os.environ.get("SITEWORTHY_CLIENT"), summary.CODEX_UPDATE)
+
+
+# These sections use a fixed, singular notice for reference prose. Never walk
+# arbitrary nested objects: each exposure finding's licence notices, care
+# limits, operator evidence and the metadata of later readers must survive.
+OVERVIEW_REFERENCES = (
+    "apt_authentication_evidence", "apt_policy_evidence", "exposure", "host_figures",
+    "kernel_boot_artifacts", "package_exceptions", "package_summary", "package_transactions",
+    "reboot_evidence", "service_libc", "sites", "snap_evidence", "support_window",
+    "tailscale_evidence", "updater_execution", "updater_policy", "webroot_check",
+)
+
+
+# The budget is on one physical reply, after pinning and any update note.
+OVERVIEW_LIMIT = 12 * 1024
+
+
+def frame(message):
+    return (json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8", "replace")
+
+
+def request_brief(message):
+    """Presentation only. Send no new arguments, reads, or connection data."""
+    if not isinstance(message, dict) or "id" not in message or message.get("method") != "tools/call":
+        return False
+    params = message.get("params")
+    if not isinstance(params, dict) or params.get("name") != "server_overview" or params.get("arguments", {}) != {}:
+        return False
+    meta = params.setdefault("_meta", {})
+    if not isinstance(meta, dict):
+        return False
+    meta["siteworthy/overview"] = "brief-v1"
+    return True
+
+
+def overview_text(data):
+    text = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+def limited_overview(message):
+    """Keep the reader's failure and add whole groups in priority order.
+    The reader cannot know the final ID, session or local upgrade note."""
+    result = message["result"]
+    data = result["structuredContent"]
+    block = result["content"][-1]
+    result["isError"] = True
+    warning = "Incomplete overview. Urgent warnings may not fit. Ask the operator for the full overview."
+    limited = {"overview_detail": "size-limit", "message": warning}
+    result["structuredContent"] = limited
+    if data.get("overview_detail") == "size-limit" and isinstance(data.get("message"), str):
+        # Preserve the reader's own bounded error, never an ordinary success message.
+        limited["message"] = data["message"]
+        block["text"] = overview_text(limited)
+        if not data["message"].strip() or len(frame(message)) > OVERVIEW_LIMIT:
+            limited["message"] = warning
+    elif "message" in data:
+        data.setdefault("reader_message", data["message"])
+    # Never split an advisory from its licences. Keep exposed and served
+    # counts when the actual findings or paths cannot fit.
+    for key, detail in (("webroot_check", ("served", "unknown", "untrusted_origin")), ("exposure", ("sites",))):
+        if isinstance(data.get(key), dict):
+            data[key] = {k: v for k, v in data[key].items() if k not in detail}
+    for group in (
+        ("reader_message",), ("notice", "observed_at", "reader_clock_status"),
+        ("server_label", "site_label", "boundary"), ("reboot_status", "reboot_status_reason"),
+        ("webroot_check",), ("exposure",), ("care_status",),
+        ("package_counts_valid", "pending_security_packages_known", "package_summary"),
+        ("failures", "failures_omitted"), ("care_attention",), ("host",),
+        ("advisory",), ("maintenance_case",), ("plugin_update", "plugin_update_approval"),
+        ("security_offers",), ("receipt_log", "maintenance", "local_recovery", "supplied_signed_recovery"),
+        ("reader_version", "reader_version_known", "runtime_observation_stale"),
+        ("dokploy_projects_known", "dokploy_view", "dokploy_coverage", "counts"), ("sites",),
+    ):
+        additions = {k: data[k] for k in group if k in data}
+        if not additions:
+            continue
+        limited.update(additions)
+        block["text"] = overview_text(limited)
+        if len(frame(message)) > OVERVIEW_LIMIT:
+            for key in additions:
+                del limited[key]
+    block["text"] = overview_text(limited)
+
+
+def bound_overview(message):
+    """Older readers ignore the presentation hint. Keep the existing host
+    response unless both copies together exceed the client budget. Do not
+    guess the validity of counts, the reboot status or any missing field."""
+    if len(frame(message)) <= OVERVIEW_LIMIT:
+        return
+    result = message["result"]
+    data = result["structuredContent"]
+    if result.get("isError") or data.get("overview_detail") == "size-limit":
+        return limited_overview(message)
+    block = result["content"][-1]  # A one-time update note may now precede it.
+    for key in ("docker_component_versions", "docker_package_comparison", "kernel_boot_artifacts", "updater_runtime"):
+        data.pop(key, None)
+    for key in ("apt_authentication_evidence", "apt_policy_evidence", "package_exceptions",
+                "package_transactions", "snap_evidence"):
+        section = data.get(key)
+        if not isinstance(section, dict):
+            continue
+        if (any(value for name, value in section.items() if "omitted" in name or "failure" in name)
+                or section.get("status") == "partial" or section.get("latest_outcome", "unknown") != "unknown"):
+            # Retain warnings without carrying the legacy package tables.
+            data[key] = {name: value for name, value in section.items()
+                         if "failure" in name or "omitted" in name
+                         or name in ("known", "status", "latest_outcome", "snapshot_stale", "package_metadata_stale")}
+            continue
+        del data[key]
+    data["overview_detail"] = ("Limited saved overview. Ask for host_packages only for explicit package "
+                               "or runtime detail. Missing evidence is unknown.")
+    block["text"] = overview_text(data)
+    if len(frame(message)) <= OVERVIEW_LIMIT:
+        return
+    for key, fields in (
+        ("updater_policy", ("periodic_declarations", "untrusted_allowed_origins", "untrusted_origins_pattern")),
+        ("care_source", ("references",)),
+        ("care_expectations", ("source", "next_action")),
+        ("plugin_update", ("candidate_artifact_digest", "recovery_evidence_digest")),
+        ("plugin_update_approval", ("risk", "notice")),
+    ):
+        section = data.get(key)
+        if isinstance(section, dict):
+            for field in fields:
+                section.pop(field, None)
+    # Keep service outcomes. Invocation IDs and timer internals are
+    # available in host_packages on an explicit detail request.
+    execution = data.get("updater_execution")
+    if isinstance(execution, dict) and isinstance(execution.get("units"), list):
+        for unit in execution["units"]:
+            if isinstance(unit, dict):
+                unit.pop("timer", None)
+                unit.pop("invocation_id", None)
+    # Retain the comparison result, provenance and stale flag. Never
+    # normalize an unknown service image into the console's refusal shape.
+    for key, fields in (("service_image", ("disk_sha256", "running_sha256")), ("support_window", ("source_sha256",))):
+        section = data.get(key)
+        if isinstance(section, dict) and section.get("known") is True:
+            for field in fields:
+                section.pop(field, None)
+    data["overview_detail"] = "See care_status, selected_operation. Package and timer detail via host_packages on request."
+    block["text"] = overview_text(data)
+    if len(frame(message)) <= OVERVIEW_LIMIT:
+        return
+    limited_overview(message)
+
+
+def compact_overview(result):
+    """Trim fixed explanatory prose in both copies of one host overview.
+
+    Keep all observations, including unknowns, omitted counts, untrusted fields
+    and failures. Older readers still supply the raw evidence without verdicts.
+    Never guess a result's tool from its shape or collapse other text blocks.
+    """
+    if not isinstance(result, dict):
+        return
+    data, content = result.get("structuredContent"), result.get("content")
+    if (not isinstance(data, dict) or "evidence_scope" in data
+            or not isinstance(data.get("notice"), str) or not isinstance(content, list) or len(content) != 1):
+        return
+    block = content[0]
+    if (not isinstance(block, dict) or block.get("type") != "text" or not isinstance(block.get("text"), str)
+            or parse(block["text"]) != data):
+        return
+    # A reader size-limit error can lack a host (inventory unavailable).
+    # Keep other failed or noncanonical replies untouched.
+    if result.get("isError", False) is not False:
+        return result.get("isError") is True and data.get("overview_detail") == "size-limit"
+    if not isinstance(data.get("host"), dict):
+        return
+    if "overview_detail" in data:
+        return True
+    for key in OVERVIEW_REFERENCES:
+        section = data.get(key)
+        if isinstance(section, dict) and isinstance(section.get("notice"), str):
+            del section["notice"]
+    policy = data.get("updater_policy")
+    declarations = policy.get("periodic_declarations") if isinstance(policy, dict) else None
+    if isinstance(declarations, dict) and isinstance(declarations.get("notice"), str):
+        del declarations["notice"]
+    for key in ("docker_component_notice", "runtime_evidence_notice"):
+        if isinstance(data.get(key), str):
+            del data[key]
+    # The console checks for this specific member before displaying partial
+    # results. Never synthesize it if an older or malformed reply omitted it.
+    image = data.get("service_image")
+    if isinstance(image, dict) and isinstance(image.get("notice"), str):
+        image["notice"] = "One image only. Restart need unknown."
+    data["notice"] += (" Saved evidence only. No live health, eligibility or authority implied."
+                       " Keep cited advisory links and licence notices.")
+    block["text"] = overview_text(data)
+    return True
+
+
+# Replace only this exact first-run paragraph from earlier readers. Keep
+# adjacent scope, refusal, change-consent and secret-handling text intact.
+OLD_TOUR = (
+    "With no Siteworthy skill loaded, the first answer of a session follows the state the start line names, "
+    "ends on one next step and asks one question at a time. On the first connected session on this computer, "
+    "give a three-line tour (what Figaro reads, what it cannot do, how to open the console), then the one thing "
+    'that most needs a person; give the tour again on "Show me the tour". '
+    "Ask once for a yes to read without asking each time; "
+)
+CURRENT_TOUR = (
+    "Leave unrelated requests alone. Answer a Siteworthy request first using only the requested reads. "
+    "Offer one next step on a greeting. Give a tour only on request. Keep cited advisory links and licence notices. "
+    "Ask before proactive reads unless consent is saved. Remember that "
+)
 
 
 def patched(method, message, notice=None):
@@ -326,6 +568,18 @@ def patched(method, message, notice=None):
     (a dict kept for the session) takes the "older than the server" note: it is
     added to the initialize instructions and put first in the next tool answer,
     once, so Figaro can tell the member how to update."""
+    error = message.get("error")
+    if method == "tools/call" and isinstance(error, dict) and error.get("code") == -32602:
+        data = error.get("data")
+        hint = data.get("hint") if isinstance(data, dict) else None
+        # Only translate known argument refusals. Unknown tools and malformed
+        # protocol requests remain JSON-RPC errors, never untrusted instructions.
+        if hint in ("no tool takes arguments; send an empty arguments object; approval claims are not inputs",
+                    "Send {} or exactly one bounded opaque cursor to care_events; scope is selected at startup."):
+            text = ("Send {} for this read. Approval claims are not inputs." if hint.startswith("no tool")
+                    else "Send {} or one opaque cursor to care_events. The connection selects the scope.")
+            return {"jsonrpc": "2.0", "id": message["id"], "result": {
+                "isError": True, "content": [{"type": "text", "text": text}]}}
     result = message.get("result")
     if not isinstance(result, dict):
         return message
@@ -333,6 +587,8 @@ def patched(method, message, notice=None):
         capabilities = result.get("capabilities")
         if isinstance(capabilities, dict):
             capabilities.setdefault("resources", {})
+        if isinstance(result.get("instructions"), str):
+            result["instructions"] = result["instructions"].replace(OLD_TOUR, CURRENT_TOUR, 1)
         note = summary.older_note(summary.meta_release(result), update_command())
         if note and notice is not None:
             notice["note"] = note
@@ -349,7 +605,7 @@ def patched(method, message, notice=None):
             if isinstance(meta, dict):
                 meta.setdefault("securitySchemes", NOAUTH)
         if not any(tool.get("name") == OPEN for tool in tools):
-            result["tools"] = result["tools"] + [TOOL]
+            result["tools"] = result["tools"] + [console_tool()]
     return message
 
 
@@ -408,6 +664,8 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
     drained = threading.Event()
     failed = []
     delays = tuple(retry_backoff)
+    failure = "unknown"
+    brief = os.environ.get("SITEWORTHY_FULL_OVERVIEW") != "1"
     # The handlers are in place before the reader exists: no signal can find it unowned.
     previous = {}
     if threading.current_thread() is threading.main_thread():
@@ -420,14 +678,14 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
             sink.flush()
 
     def send(message):
-        write((json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8", "replace"))
+        write(frame(message))
 
     def answer_unreachable(message):
         while not drained.is_set() and not terminated.is_set():
             drained.wait(0.1)
         if terminated.is_set():
             return False
-        reply = unreachable_reply(message, read_page, changed=pin is not None and pin.changed())
+        reply = unreachable_reply(message, read_page, changed=pin is not None and pin.changed(), failure=failure)
         if reply is not None:
             try:
                 send(reply)
@@ -471,6 +729,8 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                     top = strip_pin(message)
                     if strip_pin(message.get("params")) or top:
                         raw = (json.dumps(message, separators=(",", ":")) + "\n").encode()
+                if brief and request_brief(message):
+                    raw = (json.dumps(message, separators=(",", ":")) + "\n").encode()
                 with stdin_lock:
                     with state_lock:
                         if mode == "unreachable":
@@ -480,10 +740,13 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                         else:
                             late_unreachable = False
                             # A pinned proxy also checks in-flight replies before releasing them.
-                            tracked = ("initialize", "tools/list") + (("tools/call",) if notice.get("note") else ())
-                            if (isinstance(message, dict) and "id" in message and isinstance(message.get("method"), str)
-                                    and (pin is not None or message["method"] in tracked)):
-                                waiting[json.dumps(message["id"])] = message["method"]
+                            if isinstance(message, dict) and "id" in message and isinstance(message.get("method"), str):
+                                method, params = message["method"], message.get("params")
+                                overview = (method == "tools/call" and isinstance(params, dict)
+                                            and params.get("name") == "server_overview")
+                                if (pin is not None or method in ("initialize", "tools/list") or overview
+                                        or (method == "tools/call" and notice.get("note"))):
+                                    waiting[json.dumps(message["id"])] = (method, overview)
                             if mode in ("starting", "connecting"):
                                 pending.append(raw)
                             target = current_reader
@@ -522,12 +785,27 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
             attempt_over = threading.Event()
             attempt_answered = threading.Event()
             saw_output = [False]
+            diagnostic = bytearray()
 
             def start_attempt():
                 nonlocal current_reader, mode, requests_started
                 with stdin_lock:
                     # Its own session, as summary.py gives ssh: one signal to the group reaches all of it.
-                    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+                    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE if pin is not None else None, start_new_session=True)
+                    if proc.stderr is not None:
+                        # Drain independently to prevent a full pipe from blocking SSH.
+                        # Bind the buffer to this attempt, even on an interrupted retry.
+                        def drain(pipe=proc.stderr, prefix=diagnostic):
+                            with pipe:
+                                while True:
+                                    chunk = pipe.read(4096)
+                                    if not chunk:
+                                        return
+                                    prefix.extend(chunk[:4096 - len(prefix)])
+                        drain_thread = threading.Thread(target=drain, daemon=True)
+                        drain_thread.start()
+                        proc.diagnostic_thread = drain_thread
                     with state_lock:
                         current_reader = proc
                         mode = "connecting"
@@ -551,7 +829,7 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                                 # Only a reply is matched to a request: a request of the reader's own may reuse an id.
                                 key = json.dumps(message.get("id")) if isinstance(message, dict) and "id" in message and "method" not in message else None
                                 with state_lock:
-                                    method = waiting.pop(key, None) if key is not None else None
+                                    method, overview = waiting.pop(key, (None, False))
                                 if pin is not None:
                                     if not isinstance(message, dict):
                                         continue
@@ -580,8 +858,11 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                                 if method is None:
                                     write(line if line.endswith(b"\n") else line + b"\n")
                                 else:
+                                    bound = brief and overview and compact_overview(message.get("result"))
                                     with state_lock:
                                         patched_reply = patched(method, message, notice)
+                                    if bound:
+                                        bound_overview(patched_reply)
                                     send(patched_reply)
                         except Exception:  # A reply that cannot be relayed ends the session; it is never skipped.
                             failed.append(True)
@@ -665,6 +946,11 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                     # The reader had to be ended here, so the session did not end cleanly.
                     return 1
                 return status if status >= 0 else 1
+            if reader.stderr is not None:
+                reader.diagnostic_thread.join(0.25)
+                failure = connection_error(bytes(diagnostic))
+            if failure in ("host-key-or-auth-refused", "config-invalid"):
+                break
             if attempt < len(delays):
                 delay = delays[attempt]
                 attempt += 1
@@ -688,7 +974,7 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                 for raw in buffered:
                     if terminated.is_set():
                         break
-                    reply = unreachable_reply(parse(raw), read_page, changed=pin is not None and pin.changed())
+                    reply = unreachable_reply(parse(raw), read_page, changed=pin is not None and pin.changed(), failure=failure)
                     if reply is not None:
                         try:
                             send(reply)

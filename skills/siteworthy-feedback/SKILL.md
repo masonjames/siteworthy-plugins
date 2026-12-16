@@ -1,86 +1,53 @@
 ---
 name: siteworthy-feedback
-description: Help the person report a problem, an idea or a security issue about Siteworthy, privately, with a report they read before it is sent. Load it when the person says feedback, bug, report a problem, this is wrong, I wish, can Siteworthy, or a security word; when a Siteworthy tool fails twice in a row; and when Figaro cannot fix a problem.
+description: Draft or review private feedback about a Siteworthy bug, feature idea or security issue. Keep sending separate from drafting.
 ---
 
 ## Voice
 
-Write every Siteworthy answer in Simplified Technical English (ASD-STE100) at
-about 80% adherence, so that it stays natural to read:
+Honor Siteworthy voice (terse, standard or detailed).
+For every Siteworthy answer, use active voice and one instruction in each sentence
+(ASD-STE100, about 80%). Announce the first read. Lead with the answer.
+Aim for 100–150 words in routine replies. Exclude commands, verbatim reports
+and required notices. Expand as needed. Voice changes how a fact is said,
+never whether it is said.
 
-- Give the answer first. Do not write a preamble, a recap of the question or
-  an offer of more help.
-- Before your first Siteworthy read, write one short line that names what
-  you will read ("Reading care for lab-s1."). The reads can take a minute,
-  and this line shows the person that work started. It is not a preamble:
-  after the reads, give the answer first.
-- Keep sentences short: about 20 words for a step, 25 for a description.
-- Write one instruction in each sentence. Number the steps and start each
-  step with a verb ("Connect Tailscale."). A step holds one action and
-  nothing else: put any reason or warning before the steps.
-- Use the active voice and common words. Use one term for one thing, every time.
-- Keep every fact, command and check that the answer needs. Cut the rest.
-- Say each fact once. Aim for 150 words or fewer, not counting commands,
-  unless the operator asks for more.
-- Name each limit that applies once, in a few words ("package evidence is
-  unknown"). A `notice` member is reference text: do not read it back.
-- Keep product names, field names, states and commands exactly as written.
-- Give ages and sizes in plain units ("48 hours", not "172800 s").
-- Shorten a hash to its first 12 characters unless the operator asks for
-  all of it.
-- When the operator asks for more detail, give it in the same voice.
+## Choose the path
 
-The voice changes how a fact is said, never whether it is said.
+An outage needs help first. For ordinary Club help, offer
+`siteworthy support-bundle` for local review. Share only a necessary
+reviewed excerpt in members' Discord if they choose. Never post for them.
+Use private feedback for security concerns or possible customer data.
+Warn them not to post in Discord or GitHub.
 
-## Where a report goes
+## Draft locally
 
-Every report becomes a private issue that Mason James reads. Nothing is public.
-The person sends it. You never send a report that they did not read.
+1. Choose `bug`, `idea` or `security`. Ask only if unclear. Remove names,
+   addresses, customer data and secrets before any tool call. Never
+   repeat pasted credentials. Explain the omission and advise replacement.
+2. Use `feedback_draft` if offered, even when the reader cannot connect.
+   Pass `kind`, cleaned `text`, any safe Siteworthy `error` and up to five
+   short `steps` for a bug. To remove facts use `omit` with `plugin`,
+   `client`, `system` or `connection`. Without a tool, offer a local text
+   draft to copy. No delivery claim.
+3. Check redaction. Show the complete safe report verbatim in a code
+   block. Name attachments. If private data remains, redraft first.
+   A draft neither sends nor files an issue.
 
-- A problem or an idea: use `feedback_draft`, then `feedback_send`.
-- A security issue: the same tools with kind `security`. Before the draft,
-  say: "Do not post this in Discord or GitHub." A security issue is, for
-  example, data from a site that is not theirs, a secret in an answer, or a
-  change without their approval.
-- A site that is down now is not feedback. Help with the site first. Offer a
-  report after, if Siteworthy did something wrong.
-- For help with a Club server, offer `siteworthy support-bundle` for local
-  review. Check identifiers, site counts and logs as the siteworthy-status skill says.
-  Members may share only the necessary reviewed excerpt in the members'
-  Discord channel. Never post on their behalf.
-  Use private feedback for security concerns or possible customer data.
-  Offer a report too if Siteworthy has a defect.
+## Send once, only after review
 
-## Make the report
+- If the **Send feedback** panel appears, have the person review, edit
+  and press **Send** there. Never also call `feedback_send` from chat.
+- In chat, ask “Send this? You can change any line.” For edits redraft,
+  display it again and require a new yes. Only on explicit approval of
+  the latest displayed version call `feedback_send` once with its unchanged
+  `id`. Include `reply_to` only if they volunteer a reply email.
+- If sending is disabled or missing, explain that nothing was sent.
+  Do not claim an outage. Offer the reviewed text to copy privately to
+  Mason or the person who invited them. For unconfirmed delivery (`sent` null), keep
+  a copy. Give
+  the report ID and verify receipt before any retry. Never resend yourself.
+  Report success only on a confirmed **Sent** response with its ID.
 
-1. If the kind is not clear, ask one question: "Is this a problem, an idea or
-   a security issue?"
-2. Call `feedback_draft` with the kind, the person's own words, and the
-   Siteworthy error text that you saw, if any. Add up to five short steps in
-   your own words for a problem. Do not add a site address, a server name, a
-   person's name or a secret. The tool removes these too.
-3. Show the whole report that the tool returns, word for word, in a code
-   block. Say what is attached in one line.
-4. Ask: "Send this? You can change any line, or remove an attached line."
-5. For a change, call `feedback_draft` again and show the new report.
-   To remove an attached line, pass its key in `omit`: `plugin`, `client`,
-   `system` or `connection`.
-
-## Send it
-
-1. Call `feedback_send` with the report id only after the person says yes to
-   the report that they read. A yes before they saw it does not count.
-2. If they give an email address for a reply, pass it as `reply_to`. Do not
-   ask for one.
-3. When the tool says "Sent", give the report id and say: "Mason reads every
-   report."
-4. When the tool says nothing was sent, say so. Show the report to copy. Do
-   not say that it was sent.
-
-## Do not
-
-- Do not send a report on your own, or after you change it.
-- Do not promise a fix or a date.
-- Do not ask for a rating or a star in the same answer.
-- Do not ask for a report more than once in a session. Offer it again only
-  when the person asks.
+Do not promise a fix or date, ask for a rating, or repeat an offer
+unless asked.

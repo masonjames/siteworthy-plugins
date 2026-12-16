@@ -1,6 +1,6 @@
 # Siteworthy
 
-Siteworthy: scan and care for your sites from your AI. The free public scan is planned.
+Check a public website for free or review saved care records with an agency invite.
 
 In the beta, invited teams can ask Figaro, their read-only assistant, what their WordPress hosting server last recorded.
 
@@ -19,8 +19,10 @@ Once connected, try these questions in a Siteworthy conversation.
   missing, what the other checks show and who can follow up.
 - “What can you handle?” Figaro gives examples without reading the server.
 
-If you came to check a public URL, the planned free scan will cover security,
-speed, accessibility and SEO. Today you need an agency invite to read a server.
+You can start without an invite. Ask “Figaro, check my public site” and
+give its hostname. The scanner checks security, speed, accessibility and SEO.
+The plugin sends only the hostname to scan.siteworthy.dev when you request a
+check. A scan gives no access to the server.
 
 ## Install for your client
 
@@ -45,7 +47,7 @@ the commands and installs into the selected client. Add `--dry-run` to preview.
 | [Gemini CLI](#5-gemini-cli) | `sh ~/siteworthy/install.sh --clients gemini --include-upcoming --yes` | Preview adapter. Use the local kit steps below if the published extension is unavailable. |
 
 An agency invite is for reading the agency's own server. If you have one,
-[connect your computer](#1-connect). The hosted public scan is still planned.
+[connect your computer](#1-connect). No invite is needed for a public scan.
 
 | Other client | Install path |
 | --- | --- |
@@ -161,6 +163,24 @@ are allowed. You can still ask Figaro for a report through the connected
 For a public installation, you can enable automatic updates in Claude Code.
 Open `/plugin`, choose **Marketplaces**, select **siteworthy-claude**, and
 turn on **Enable auto-update**. Start a new session to load a reported update.
+
+If either plugin stays on an older version, check the installation source
+and scope in `/plugin`. For a user installation from the public Git
+marketplace, refresh the catalog and update both plugins. Refreshing the
+catalog alone can leave both installed copies unchanged.
+
+```sh
+claude plugin marketplace update siteworthy-claude
+claude plugin update siteworthy@siteworthy-claude --scope user
+claude plugin update siteworthy-console@siteworthy-claude --scope user
+claude plugin list
+```
+
+Check that both are enabled at the version in the public
+[release record](https://github.com/masonjames/siteworthy-plugins/blob/main/RELEASE.json).
+Restart Claude Code. If the versions differ, keep the current connection and
+ask the operator to check both packages. For a private kit, use the
+operator's signed update instead of these commands.
 
 ## 3. ChatGPT desktop or Codex
 

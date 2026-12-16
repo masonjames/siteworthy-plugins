@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "siteworthy",
   "displayName": "Siteworthy",
-  "version": "0.21.0",
-  "description": "Siteworthy: scan and care for your sites from your AI. The free security scan with PageSpeed results is planned. In the beta, invited teams can read saved WordPress hosting inventory. Where site care is configured, check records of backups and updates.",
+  "version": "0.23.0",
+  "description": "Ask Figaro to check a public website for free. See security, speed, accessibility and SEO findings. Invited teams can also read saved hosting inventory and review backup and restore evidence.",
   "logo": "assets/icon.svg",
   "suggestedPrompts": [
     "Open the Siteworthy console.",

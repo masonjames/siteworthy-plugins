@@ -6,7 +6,7 @@
 // as the Overview.
 export type ConsoleView = 'overview' | 'care' | 'operation' | 'receipts' | 'context' | 'pending'
 // The console core's built tabs (TABS in hooks/core.ts); register.tsx checks they agree.
-export type ConsoleTab = 'overview' | 'care' | 'changes' | 'server' | 'receipts'
+export type ConsoleTab = 'overview' | 'sites' | 'care' | 'changes' | 'recovery' | 'server' | 'receipts'
 
 declare module 'claude-code' {
   interface PluginState {

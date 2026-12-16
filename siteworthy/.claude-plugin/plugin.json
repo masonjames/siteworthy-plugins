@@ -1,13 +1,14 @@
 {
   "name": "siteworthy",
-  "version": "0.21.0",
-  "description": "Siteworthy: scan and care for your sites from your AI. The free security scan with PageSpeed results is planned. In the beta, invited teams can read saved WordPress hosting inventory. Where site care is configured, check records of backups and updates.",
+  "version": "0.23.0",
+  "description": "Ask Figaro to check a public website for free. See security, speed, accessibility and SEO findings. Invited teams can also read saved hosting inventory and review backup and restore evidence.",
   "author": { "name": "Mason James" },
   "hooks": "./claude/hooks.json",
   "mcpServers": {
     "siteworthy": {
       "command": "sh",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-mcp"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-app"],
+      "env": {"SITEWORTHY_CLIENT": "claude"}
     },
     "siteworthy-scan": {
       "command": "node",

@@ -134,7 +134,7 @@ SITE = re.compile(r"(?=[a-z0-9.-]{4,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9]
 SCAN_TIME = re.compile(r"[1-9][0-9]{0,11}")
 SCAN_COUNT = re.compile(r"0|[1-9][0-9]{0,5}")
 # ~/.config/siteworthy/welcome: what the person told Figaro (issue #968).
-# Figaro keeps an answer with `siteworthy-mcp --remember <key>=<value>`; the
+# The person can save an answer with `siteworthy-mcp --remember <key>=<value>`; the
 # start hooks only read it. Each value has one fixed start line.
 WELCOME = "welcome"
 REMEMBERED = {"reads": ("yes", "no"), "tour": ("shown",)}
@@ -146,9 +146,7 @@ FIRST_CONNECTED = "Siteworthy: first connected session on this computer."
 # else. connect.sh writes it; a reader that answers for a name removes that
 # name. A name in it is only compared, never printed.
 WAITING_FILE = "waiting"
-# With more than one site set up (issue #969): fixed text, a connection name
-# that matched NAME, and a number.
-SITES = "Siteworthy: %s is the current site. %s set up on this computer."
+MAX_LIST_PROFILES = 64
 
 
 def plugin_version(root=None):
@@ -685,43 +683,48 @@ def accepted(name):
         os.close(directory)
 
 
-def other_sites(name):
-    """How many other connections `connections/` holds beside `name`: entries
-    whose names are connection names and that are regular files. Nothing is
-    read from them."""
+def connections_directory():
+    directory = config_directory()
     try:
-        directory = config_directory()
-    except (Refused, OSError, ValueError):
-        return 0
-    try:
-        named = private_directory("connections", directory, "connections")
-    except (Refused, OSError, ValueError):
-        return 0
+        return private_directory("connections", directory, "connections")
     finally:
         os.close(directory)
+
+
+def local_connections():
+    """Explicit local check only. Never start SSH or change the selection."""
+    selected = connection()
+    current = selected.get("name")
+    if current is None:
+        return ["single connection"], "single connection", False
+
+    named = connections_directory()
     try:
-        others = 0
-        for entry in os.listdir(named):
-            if entry == name or not NAME.fullmatch(entry):
-                continue
-            try:
-                if stat.S_ISREG(os.stat(entry, dir_fd=named, follow_symlinks=False).st_mode):
-                    others += 1
-            except OSError:
-                continue
-        return others
-    except OSError:
-        return 0
+        # Named invitations can require a local key check per profile.
+        candidates = []
+        with os.scandir(named) as entries:
+            for entry in entries:
+                if NAME.fullmatch(entry.name):
+                    if len(candidates) >= MAX_LIST_PROFILES:
+                        fail("too many local connections to list. Use --current to check the selection")
+                    candidates.append(entry.name)
+        if current not in candidates:
+            raise Refused("connection changed")
+        names = [current]
+        for name in candidates:
+            if name != current:
+                try:
+                    raw = private_file(name, named, 65536, "connections/" + name)
+                    parse(raw, name)
+                except (Refused, OSError, ValueError):
+                    continue
+                names.append(name)
     finally:
         os.close(named)
-
-
-def sites_line(name):
-    """The start line for more than one site, or None for one site."""
-    others = other_sites(name) if name else 0
-    if not others:
-        return None
-    return SITES % (name, "1 other site is" if others == 1 else "%d other sites are" % others)
+    # Avoid printing a stale selection after an interrupted or slow check.
+    if connection(expected=current) != selected:
+        raise Refused("connection changed")
+    return sorted(names), current, len(names) != len(candidates)
 
 
 def first_run_lines(marker, now=None):
@@ -844,7 +847,7 @@ def start(update=CLAUDE_UPDATE, memory=False):
     """Print the session's start lines for one of the five first-run states.
     Only a connection that reads cleanly starts ssh; every other state is
     decided from local files and prints fixed lines. With `memory`, the start
-    hooks of Claude Code and Antigravity add the sites line (issue #969) and
+    hooks of Claude Code and Antigravity add
     what Figaro remembers (issue #968). A saved no or an unusable preference
     file skips their status read. The Hermes note uses `--summary` independently."""
     marker = first_run_marker() if memory else None
@@ -853,11 +856,8 @@ def start(update=CLAUDE_UPDATE, memory=False):
     if ended:
         print(ENDED)
     skip_status = remembered is None or remembered.get("reads") == "no"
-    connected, name = state_lines(update, marker, session_start=memory, skip_status=skip_status)
+    connected, _ = state_lines(update, marker, session_start=memory, skip_status=skip_status)
     if memory:
-        line = sites_line(name)
-        if line:
-            print(line)
         for line in memory_lines(remembered or {}, connected):
             print(line)
 
@@ -876,7 +876,7 @@ def state_lines(update, marker=None, *, session_start=False, skip_status=False):
             return False, None
         given = marker
         marker = first_run_marker() if given is None else given
-        week_line = week_module().start_line(week_files, marker) if os.environ.get("SITEWORTHY_SCAN_URL") else None
+        week_line = week_module().start_line(week_files, marker) if os.environ.get("SITEWORTHY_SCAN_URL") != "" else None
         if week_line:
             print(week_line)
             return False, None
@@ -1012,6 +1012,36 @@ def collected(data):
     return text(data["reader_clock_status"]) == "ok"
 
 
+def same_snapshot(freshness, care, inventory_only):
+    # The reader may reload the snapshot between calls. A scope label is a
+    # consistency check only, never permission to read another site.
+    scoped = "evidence_scope" in freshness or "evidence_scope" in care
+    if scoped:
+        scope = section(freshness["evidence_scope"])
+        if (scope != care["evidence_scope"] or scope.get("kind") != "selected-site"
+                or not text(scope["untrusted_installation_ref"]) or not text(scope["untrusted_site_ref"])):
+            return False
+    if "observed_at" not in freshness and "observed_at" not in care:
+        # Older inventory-only replies have no care result to age. Never
+        # grant this exception to a partial snapshot or a declared check.
+        return inventory_only and not scoped and not freshness["failures"] and not care["failures"]
+    observed = text(freshness["observed_at"])
+    # Host times are normalized to Z. Selected-site times keep the original UTC offset.
+    if observed != care["observed_at"] or (not scoped and not observed.endswith("Z")):
+        return False
+    reader_timestamp(observed)
+    return True
+
+
+def reader_timestamp(observed):
+    match = re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                         r"(?:[.]([0-9]{1,9}))?(?:Z|[+-]00:00)", text(observed))
+    if not match:
+        raise ValueError("reader timestamp")
+    second = datetime.datetime.strptime(observed[:19], "%Y-%m-%dT%H:%M:%S")
+    return second, int((match[1] or "").ljust(9, "0"))
+
+
 def partial_inventory(freshness, care):
     # The reader repeats a host collection failure on both tools. Match just
     # the independent containerd comparison and an explicit empty declaration.
@@ -1027,11 +1057,6 @@ def partial_inventory(freshness, care):
                 or count(data.get("failures_omitted", 0), 10 ** 6)
                 or data["reader_clock_status"] != "ok"):
             return False
-    observed = text(freshness["observed_at"])
-    if (observed != care["observed_at"] or not re.fullmatch(
-            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,9})?Z", observed)):
-        return False
-    datetime.datetime.strptime(observed[:19], "%Y-%m-%dT%H:%M:%S")
     return (len(care["care_status"]) == 3 and care["care_expectations"] is None
             and care["receipt_log"] is None)
 
@@ -1079,6 +1104,78 @@ def mcp_hint(output):
         return None
 
 
+def care_agrees(scope, status, summary):
+    # Care evaluation is a different clock from inventory capture. The two
+    # care projections copy the very same instant, including fractional seconds.
+    times = [text(view["evaluated_at"]) for view in (status, summary) if "evaluated_at" in view]
+    if times and times[0] != times[-1]:
+        return False
+    evaluated = reader_timestamp(times[0]) if times else None
+    if scope is not None:
+        for name in ("site", "installation"):
+            key = "caller_asserted_" + name
+            if key in summary and summary[key] != scope["untrusted_" + name + "_ref"]:
+                return False
+    for item in summary["expectations"]:
+        age = count(item["age_seconds"], 2 ** 63 - 1) if "age_seconds" in item else None
+        if "observed_completed_at" in item:
+            # Compare the entire UTC instant before checking the reader's
+            # whole-second age. Native cycles subtract Unix seconds.
+            completed = reader_timestamp(item["observed_completed_at"])
+            if evaluated is None or completed > evaluated:
+                return False
+            elapsed = evaluated[0] - completed[0]
+            seconds = elapsed.days * 86400 + elapsed.seconds
+            if age is not None and age != seconds:
+                return False
+            age = seconds
+        if "within_seconds" in item:
+            limit = count(item["within_seconds"], 2 ** 63 - 1)
+            if not limit or (age is not None and age > limit):
+                return False
+    return True
+
+
+def receipt_refused(reason):
+    # Older readers do not all give successful walks the same reason.
+    return (text(reason) in ("clock-regression", "canceled", "resource-policy",
+                             "selected-site-log-unverifiable", "recorded-failed")
+            or (reason.startswith("selected-log-") and reason != "selected-log-verified"))
+
+
+def receipt_agrees(source, log, expectations):
+    # Readers before care_source exposed the log directly. Later readers
+    # reference its one verified head, not each expectation's older receipt.
+    reference = None
+    if source is not None:
+        refs = source.get("references")
+        if receipt_refused(source["reason"]) or type(refs) is not list or len(refs) != 1:
+            return False
+        reference = section(refs[0])
+        if not text(reference["receipt_id"]).strip() or ("log" in reference and not text(reference["log"]).strip()):
+            return False
+    if log is None:
+        return True
+    if section(log).get("availability") != "verified" or receipt_refused(log.get("reason", "")):
+        return False
+    if "count" in log:
+        total = count(log["count"], 2 ** 64 - 1)
+        if not total:
+            return False
+        head = log.get("head", reference["receipt_id"] if reference else None)
+        for item in expectations:
+            if "receipt_sequence" in item:
+                sequence = count(item["receipt_sequence"], total)
+                if not sequence or (sequence == total and head is not None and item.get("receipt_id", head) != head):
+                    return False
+    for field, key in (("head", "receipt_id"), ("log", "log")):
+        if field in log:
+            value = text(log[field])
+            if not value.strip() or (reference is not None and value != reference.get(key)):
+                return False
+    return True
+
+
 def mcp_status(replies):
     """Read the two observations independently of the optional release hint."""
     try:
@@ -1101,6 +1198,8 @@ def mcp_status(replies):
         availability = text(status["availability"])
         expected = count(status["expectations"], 10 ** 6)
         fresh = count(status["fresh_success"], expected)
+        if not same_snapshot(freshness, care, availability == "not_configured"):
+            return None
         if availability == "not_configured" and expected == 0 and partial_inventory(freshness, care):
             return "needs attention", ("partial snapshot " + human_age(age)
                                        + " · containerd comparison refused · care not declared")
@@ -1108,15 +1207,19 @@ def mcp_status(replies):
         if availability == "not_configured":
             # Not declared means nothing declared: any expectation beside it
             # is a payload this hint does not understand.
-            if expected != 0 or care.get("care_expectations") is not None:
+            if expected != 0 or care.get("care_expectations") is not None or care.get("care_source") is not None:
                 return None
             word, care_words = "inventory only", "care not declared"
         else:
             summary = care.get("care_expectations")
             summary = {} if summary is None else section(summary)
             source = care.get("care_source")
+            nested = summary.get("source")
             if source is None:
-                source = summary.get("source")
+                source = nested
+            elif nested is not None and source != nested:
+                # Both fields project the same selection, including its receipts.
+                return None
             states = summary.get("expectations", [])
             if type(states) is not list:
                 return None
@@ -1140,6 +1243,14 @@ def mcp_status(replies):
                        and expected > 0 and fresh == expected
                        and len(states) == expected
                        and all(state == "fresh-success" for state in states))
+            if care_ok and not care_agrees(care.get("evidence_scope"), status, summary):
+                return None
+            # A receipt-backed success cannot contradict either log view.
+            # Native care carries its own evidence instead of a receipt log.
+            if care_ok and (source is None or source["kind"] == "receipt-log"):
+                if (("log_availability" in status and status["log_availability"] != "verified")
+                        or not receipt_agrees(source, care.get("receipt_log"), summary["expectations"])):
+                    return None
             word = "care ok" if care_ok else "needs attention"
             care_words = "care %d of %d fresh · source integrity %s" % (
                 fresh, expected, "verified" if verified else "not verified")
@@ -1396,6 +1507,18 @@ def main():
         if not NAME.fullmatch(args[1]):
             fail("invalid connection name")
         name = args[1]
+    elif args == ["--connections"]:
+        try:
+            names, selected, incomplete = local_connections()
+        except (OSError, Refused, ValueError):
+            fail("cannot verify local connections")
+        print("Local connections (access not checked)")
+        for label in names:
+            print("  " + label + (" (next session)" if label == selected else ""))
+        if incomplete:
+            print("siteworthy-mcp: some local settings could not be verified and were omitted", file=sys.stderr)
+            return 1
+        return 0
     elif args == ["--current"]:
         # Local selection only. No handshake, settings change or host details.
         try:

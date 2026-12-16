@@ -24,7 +24,7 @@ def today():
 
 
 def origin():
-    parts = urlsplit(os.environ.get("SITEWORTHY_SCAN_URL", ""))
+    parts = urlsplit(os.environ.get("SITEWORTHY_SCAN_URL", "https://scan.siteworthy.dev/scan"))
     if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password or
             parts.path != "/scan" or parts.query or parts.fragment):
         raise ValueError("scan service is not configured")
