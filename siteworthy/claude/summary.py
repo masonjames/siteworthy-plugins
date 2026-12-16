@@ -691,6 +691,74 @@ def connections_directory():
         os.close(directory)
 
 
+def connection_metadata(name, active=False):
+    """Map a validated connection profile name to safe display metadata."""
+    label = " ".join(part.capitalize() for part in name.split("-") if part)
+    scope = "lab" if name == "lab" else "unclassified"
+    return {"name": name, "label": label, "scope": scope, "active": bool(active)}
+
+
+def list_connections(current=None):
+    """Read-only list of validated connection profile metadata in
+    ~/.config/siteworthy/connections/. Strictly checks 0700 directories, 0600
+    regular files owned by this user (no symlinks), and NAME regex. Never reads
+    or exposes hostnames, IPs, SSH keys, or secrets."""
+    try:
+        directory = config_directory()
+    except (Refused, OSError, ValueError):
+        return []
+    try:
+        try:
+            named = private_directory("connections", directory, "connections")
+        except (Refused, OSError, ValueError):
+            return []
+        try:
+            try:
+                os.stat("connection", dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                return []
+            if current is None:
+                try:
+                    raw_current = private_file("current", directory, 4096, "current")
+                except (Refused, OSError, ValueError):
+                    active_name = None
+                else:
+                    text_current = raw_current.decode("ascii", errors="replace")
+                    if text_current.endswith("\n"):
+                        text_current = text_current[:-1]
+                    active_name = text_current if NAME.fullmatch(text_current) else None
+            else:
+                active_name = current if isinstance(current, str) and NAME.fullmatch(current) else None
+            names = []
+            with os.scandir(named) as entries:
+                for entry in entries:
+                    if not NAME.fullmatch(entry.name):
+                        continue
+                    if len(names) >= MAX_LIST_PROFILES:
+                        break
+                    try:
+                        fd = os.open(entry.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=named)
+                    except (OSError, ValueError):
+                        continue
+                    try:
+                        info = os.fstat(fd)
+                    except OSError:
+                        continue
+                    finally:
+                        os.close(fd)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                            or stat.S_IMODE(info.st_mode) != 0o600):
+                        continue
+                    names.append(entry.name)
+        finally:
+            os.close(named)
+    finally:
+        os.close(directory)
+    return [connection_metadata(name, active=(name == active_name)) for name in sorted(names)]
+
+
 def local_connections():
     """Explicit local check only. Never start SSH or change the selection."""
     selected = connection()
@@ -1275,9 +1343,10 @@ def printable(line):
 def exchange(argv, requests):
     """Write requests to one ssh session, close its stdin and read its stdout
     within the deadline and output limit. Returns (exit, output, failure):
-    failure is None, "start" (ssh did not start), "deadline", "limit" or
-    "read"; after a failure the output is empty and the exit 255."""
+    failure is None, "start" (ssh did not start), "deadline", "network",
+    "limit" or "read"; after a failure the output is empty and the exit 255."""
     output = b""
+    stderr_buf = bytearray()
     code = 255
     failure = None
     # Bound both elapsed time and bytes; never inherit or replay SSH stderr.
@@ -1288,7 +1357,7 @@ def exchange(argv, requests):
         # A new session puts ssh and anything it starts (ProxyCommand, a forked
         # child) in one process group the deadline can kill as a whole.
         with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, start_new_session=True) as process:
+                              stderr=subprocess.PIPE, start_new_session=True) as process:
             try:
                 # Far below any pipe's capacity, so this write cannot block. A
                 # server that ran `status` and already exited closed the pipe:
@@ -1299,7 +1368,8 @@ def exchange(argv, requests):
                     pass
                 process.stdin.close()
                 with selectors.DefaultSelector() as selector:
-                    selector.register(process.stdout, selectors.EVENT_READ)
+                    selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+                    selector.register(process.stderr, selectors.EVENT_READ, "stderr")
                     while selector.get_map():
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
@@ -1314,10 +1384,25 @@ def exchange(argv, requests):
                             chunk = os.read(key.fd, 4096)
                             if not chunk:
                                 selector.unregister(key.fileobj)
-                            output += chunk
-                            if len(output) > 65536:
-                                raise ValueError("output limit")
+                                continue
+                            if key.data == "stdout":
+                                output += chunk
+                                if len(output) > 65536:
+                                    raise ValueError("output limit")
+                            elif len(stderr_buf) < 4096:
+                                stderr_buf.extend(chunk[:4096 - len(stderr_buf)])
                 code = process.wait(timeout=max(0, deadline - time.monotonic()))
+                if code == 255 and stderr_buf:
+                    diag = bytes(stderr_buf).lower()
+                    if any(fragment in diag for fragment in (b"timed out", b"connection timeout")):
+                        output = b""
+                        failure = "deadline"
+                    elif any(fragment in diag for fragment in (
+                            b"no route to host", b"network is unreachable",
+                            b"could not resolve hostname", b"connection reset",
+                            b"temporary failure in name resolution")):
+                        output = b""
+                        failure = "network"
             except (OSError, ValueError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
                 kill_group(process)
                 process.wait()
@@ -1441,6 +1526,8 @@ def check(argv, name=None):
         verdict = "not connected: cannot start ssh"
     elif failure == "deadline":
         verdict = "not connected: no answer within 10 s (unreachable or stalled)"
+    elif failure == "network":
+        verdict = "not connected: network unreachable or host could not be resolved"
     elif failure == "limit":
         verdict = "not connected: not a Siteworthy server"
     elif code == 255:

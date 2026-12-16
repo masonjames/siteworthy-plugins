@@ -54,6 +54,24 @@ Separate backup age, off-server custody, matching restore and application
 checks. A backup cannot prove recovery. Neither a receipt nor a recorded
 pass establishes current readiness, completeness or independent verification.
 
+## Server and per-site backups
+
+Report `care_status.backup_inventory.server_backups` (server-level
+backups such as Restic/R2 snapshots) and
+`care_status.backup_inventory.site_backups` (per-site backups)
+separately when `care_status.backup_inventory` is present; otherwise
+state that backup inventory is unknown or not configured. Keep
+backup-created distinct from restore-proven (`restore_proven`,
+`last_verified_restore_at`, `app_checks_passed`): a recorded snapshot or
+per-site archive proves capture only, never restore readiness or
+application health without a matching restore and application check.
+Give timestamps, counts, windows and missing or unknown coverage
+honestly. Never claim a backup exists or will restore when inventory is
+missing or stale. When comparing backups across `fleet_overview` scopes
+(`current`, `all` or one local `profile`), state `owner_only_notice`: it
+is an owner-only local lens across connected read-only snapshots, not
+tenant isolation.
+
 For a broader attention request include `server_overview.webroot_check`
 and `server_overview.exposure`. A failed web root check is failed care
 even if declared care is fresh. Exposed sites need action. Keep finding

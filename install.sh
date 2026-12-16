@@ -72,14 +72,14 @@ Options:
   -y, --yes               Install into selected clients without prompting.
   -n, --dry-run           Show detected clients and exact commands without running them.
       --clients LIST      Comma-separated clients (claude-code, claude-desktop, codex,
-                          all, or none).
-      --include-upcoming  (experimental) Also allow installing Gemini CLI and
-                          Antigravity from GitHub.
+                          gemini, antigravity, all, or none).
+      --include-upcoming  Accepted for backward compatibility (Gemini CLI and
+                          Antigravity are now ready by default).
   -h, --help              Show this help text.
 
 Supported clients:
-  Ready today:            Claude Code, Claude Desktop, Codex
-  Coming with public kit: Gemini CLI, Antigravity, OpenCode
+  Ready today:            Claude Code, Claude Desktop, Codex, Gemini CLI, Antigravity
+  Coming with public kit: OpenCode
 
 More details: https://docs.siteworthy.dev/connect/
 EOF
@@ -300,6 +300,7 @@ client_is_installed() {
 detect_clients() {
     CLAUDE_BLOCKED=0
     CODEX_BLOCKED=0
+    ANTIGRAVITY_STATE=''
     if command -v claude >/dev/null 2>&1; then
         HAS_CLAUDE_CODE=1
         probe_claude || CLAUDE_BLOCKED=1
@@ -327,9 +328,7 @@ detect_clients() {
     fi
     if command -v agy >/dev/null 2>&1; then
         HAS_ANTIGRAVITY=1
-        if [ "$INCLUDE_UPCOMING" -eq 1 ]; then
-            probe_antigravity || ANTIGRAVITY_STATE=blocked
-        fi
+        probe_antigravity || ANTIGRAVITY_STATE=blocked
     fi
     if command -v opencode >/dev/null 2>&1; then
         HAS_OPENCODE=1
@@ -349,15 +348,13 @@ detect_clients() {
         READY_CLIENTS=$(append_unique "$READY_CLIENTS" codex)
         READY_COUNT=$((READY_COUNT + 1))
     fi
-    if [ "$INCLUDE_UPCOMING" -eq 1 ]; then
-        if [ "$HAS_GEMINI" -eq 1 ]; then
-            READY_CLIENTS=$(append_unique "$READY_CLIENTS" gemini)
-            READY_COUNT=$((READY_COUNT + 1))
-        fi
-        if [ "$HAS_ANTIGRAVITY" -eq 1 ]; then
-            READY_CLIENTS=$(append_unique "$READY_CLIENTS" antigravity)
-            READY_COUNT=$((READY_COUNT + 1))
-        fi
+    if [ "$HAS_GEMINI" -eq 1 ]; then
+        READY_CLIENTS=$(append_unique "$READY_CLIENTS" gemini)
+        READY_COUNT=$((READY_COUNT + 1))
+    fi
+    if [ "$HAS_ANTIGRAVITY" -eq 1 ]; then
+        READY_CLIENTS=$(append_unique "$READY_CLIENTS" antigravity)
+        READY_COUNT=$((READY_COUNT + 1))
     fi
 }
 
@@ -386,8 +383,8 @@ print_detected() {
     printf 'Siteworthy installer (%s)\n\n' "$OS_NAME"
     if ! any_client_detected; then
         printf 'No supported AI clients detected on this computer.\n'
-        printf 'Supported clients: Claude Code, Claude Desktop, Codex\n'
-        printf 'Coming with public kit: Gemini CLI, Antigravity, OpenCode\n'
+        printf 'Supported clients: Claude Code, Claude Desktop, Codex, Gemini CLI, Antigravity\n'
+        printf 'Coming with public kit: OpenCode\n'
         return
     fi
 
@@ -408,15 +405,6 @@ print_detected() {
     if [ "$HAS_CLAUDE_DESKTOP" -eq 1 ] && [ "$HAS_CLAUDE_CODE" -eq 0 ]; then
         printf '  -  %-16s detected (requires claude CLI, or add %s in Claude Desktop Plugins)\n' \
             'Claude Desktop' "$MARKETPLACE_REPO"
-    fi
-
-    if [ "$INCLUDE_UPCOMING" -eq 0 ]; then
-        if [ "$HAS_GEMINI" -eq 1 ]; then
-            printf '  -  %-16s detected (public kit pending; see siteworthy.dev/install)\n' 'Gemini CLI'
-        fi
-        if [ "$HAS_ANTIGRAVITY" -eq 1 ]; then
-            printf '  -  %-16s detected (public kit pending; see siteworthy.dev/install)\n' 'Antigravity'
-        fi
     fi
 
     if [ "$HAS_OPENCODE" -eq 1 ]; then

@@ -25,10 +25,22 @@ button, input, select { font: inherit; color: inherit }
 button { cursor: pointer }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
 .wrap { max-width: 1320px; margin-inline: auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
-.top .wrap { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; padding-block: 18px 6px; }
+.top .wrap { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding-block: 18px 6px; }
 .brand { font-weight: 600; font-size: 18px; letter-spacing: -.01em; }
 .brand .mark { width: 20px; height: 20px; margin-right: 8px; vertical-align: -3px; border-radius: 3px; box-shadow: 0 0 0 1px var(--line); }
-.scope { color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+.scope-switcher { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 3px; background: var(--sunk); border: 1px solid var(--line); border-radius: 9px; margin-left: auto; }
+.scope-switcher button { background: transparent; border: 0; border-radius: 6px; padding: 4px 10px; font-size: 13px; font-weight: 500; color: var(--muted); white-space: nowrap; }
+.scope-switcher button[aria-pressed="true"] { background: var(--surface); color: var(--fg); font-weight: 600; box-shadow: 0 1px 2px #00000014; }
+.scope { color: var(--muted); min-width: 0; overflow-wrap: anywhere; flex-basis: 100%; font-size: 14px; }
+.lens-strip { margin: 0; background: var(--accent-soft); color: var(--fg); border: 1px solid var(--line); border-inline-start: 4px solid var(--accent); border-radius: var(--r); padding: 10px 14px; font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+.lens-strip strong { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--accent); }
+.fleet-panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); padding: 16px 20px; display: grid; gap: 12px; min-width: 0; }
+.fleet-head { display: grid; gap: 2px; }
+.fleet-head h2 { margin: 0; font-size: 15px; font-weight: 600; color: var(--fg); }
+.fleet-metrics { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr)); }
+.fleet-metric { background: var(--sunk); border-radius: 8px; padding: 10px 12px; display: grid; gap: 2px; }
+.fleet-metric .fleet-label { font-size: 12px; color: var(--muted); }
+.fleet-metric strong { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; letter-spacing: -.01em; overflow-wrap: anywhere; }
 .local-connection { min-width: 0; max-width: 100%; overflow-wrap: anywhere; color: var(--muted); font-size: 14px; }
 .local-connection code { font: 500 14px var(--mono); color: var(--fg); }
 .scope b { color: var(--fg); font-weight: 500; }
@@ -199,8 +211,9 @@ button[data-setup] { margin: 12px 0 -6px; padding: 0 8px; }
 }
 /* Give narrow panels and touchscreens the same tap targets as the briefing actions. */
 @media (max-width: 560px), (pointer: coarse) {
-  .tabs button, .ask, .retry { min-width: 44px; min-height: 44px; }
-  .ask, .retry { font-size: 14px; }
+  .tabs button, .ask, .retry, .scope-switcher button { min-width: 44px; min-height: 44px; }
+  .ask, .retry, .scope-switcher button { font-size: 14px; }
+  .scope-switcher { margin-left: 0; width: 100%; }
 }
 /* Narrow screens: tighter cards, and a row's own ask drops under its value. */
 @media (max-width: 560px) {

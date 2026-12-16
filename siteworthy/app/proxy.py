@@ -18,9 +18,12 @@ When the reader exits 255 before sending any byte (for example while Tailscale i
 the proxy retries with a short backoff and, if still unreachable, stays up to answer cleanly
 instead of exiting 255.
 """
+import concurrent.futures
 import importlib.util
 import json
 import os
+import re
+import selectors
 import signal
 import subprocess
 import sys
@@ -37,6 +40,9 @@ _SPEC.loader.exec_module(summary)
 URI = "ui://siteworthy/console"
 MIME = "text/html;profile=mcp-app"
 OPEN = "console_open"
+FLEET = "fleet_overview"
+FLEET_SCOPES = ("current", "all")
+OWNER_ONLY_NOTICE = "Owner-only local lens across connected read-only snapshots. Does not create tenant isolation."
 ICON = ("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%201024%201024%22%20"
         "width%3D%221024%22%20height%3D%221024%22%3E%3Crect%20width%3D%221024%22%20height%3D%221024%22%20fill%3D%22%2312263f%22/%3E"
         "%3Crect%20y%3D%22512%22%20width%3D%221024%22%20height%3D%22512%22%20fill%3D%22%23c5432b%22/%3E%3Ccircle%20cx%3D%22512%22%20"
@@ -62,6 +68,22 @@ TOOL = {
         },
         "securitySchemes": NOAUTH,
     },
+}
+FLEET_TOOL = {
+    "name": FLEET,
+    "title": "Fleet Overview",
+    "description": "Read-only owner-only local lens across connected Siteworthy snapshots "
+                   "(scope: current or all, or one local profile). Does not create tenant isolation.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "scope": {"type": "string", "enum": list(FLEET_SCOPES)},
+            "profile": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$"},
+        },
+        "additionalProperties": False,
+    },
+    "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "_meta": {"securitySchemes": NOAUTH},
 }
 RESOURCE = {
     "uri": URI, "name": "console", "title": "Siteworthy console", "mimeType": MIME,
@@ -113,9 +135,31 @@ ALONE = {"none": (UNCONNECTED, NOT_READ, INSTRUCTIONS),
          "invalid": (INVALID_RESULT, INVALID_RESULT, INVALID)}
 SESSION = "siteworthy/session"
 CONNECTION = "siteworthy/connection"
-KNOWN_TOOLS = frozenset(summary.CHECK_TOOLS) | {OPEN}
+CONNECTIONS_META = "siteworthy/connections"
+SCOPES_META = "siteworthy/scopes"
+RESERVED_META = (CONNECTION, SESSION, CONNECTIONS_META, SCOPES_META)
+KNOWN_TOOLS = frozenset(summary.CHECK_TOOLS) | {OPEN, FLEET, "fleet_summary", "fleet_drift"}
 # Delays (seconds) before each retry when the reader exits 255 before sending any byte.
 RETRY_BACKOFF = (0.5, 1.5)
+FLEET_OVERALL_TIMEOUT = 5.0
+FLEET_MAX_TARGETS = 8
+FLEET_MAX_BYTES = 2 * 1024 * 1024
+FLEET_TOOLS = ("inventory_freshness", "server_overview", "container_list", "care_status")
+FLEET_REQUESTS = b"".join(json.dumps(message, separators=(",", ":")).encode() + b"\n" for message in (
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": summary.PROTOCOL, "capabilities": {},
+        "clientInfo": {"name": "siteworthy-fleet", "version": "1"}}},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+     "params": {"name": "inventory_freshness", "arguments": {}}},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+     "params": {"name": "server_overview", "arguments": {}}},
+    {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+     "params": {"name": "container_list", "arguments": {}}},
+    {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+     "params": {"name": "care_status", "arguments": {}}},
+))
+WORDPRESS_PATTERN = re.compile(r"wordpress|(?:^|[-_./:])wp(?:[-_./:]|$)")
 
 
 class ConnectionPin:
@@ -142,20 +186,27 @@ class ConnectionPin:
         return self.invalid.is_set()
 
     def opened(self, result):
-        # App-only metadata. Never add a connection to content, the model's
+        # App-only metadata. Never add connection names to content, the model's
         # structured result, an error, the reader's arguments or instructions.
         meta = {SESSION: self.session}
         if self.name:
             meta[CONNECTION] = self.name
+            connections = summary.list_connections(current=self.name)
+            if connections:
+                meta[CONNECTIONS_META] = connections
+                meta[SCOPES_META] = [
+                    {"id": "profile:" + conn["name"], "label": conn["label"], "profile": conn["name"]}
+                    for conn in connections
+                ] + [{"id": "all", "label": "All Clients (God View)"}]
         return dict(result, _meta=meta)
 
 
 def strip_pin(obj):
-    """Reserve both metadata fields for this proxy, in either direction."""
+    """Reserve proxy metadata fields in either direction."""
     meta = obj.get("_meta") if isinstance(obj, dict) else None
-    if isinstance(meta, dict) and (CONNECTION in meta or SESSION in meta):
-        meta.pop(CONNECTION, None)
-        meta.pop(SESSION, None)
+    if isinstance(meta, dict) and any(key in meta for key in RESERVED_META):
+        for key in RESERVED_META:
+            meta.pop(key, None)
         return True
     return False
 
@@ -285,6 +336,7 @@ def unreachable_tools(reason=UNREACHABLE):
             "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
             "_meta": {"securitySchemes": NOAUTH},
         })
+    tools.append(dict(FLEET_TOOL, description=reason))
     tools.append(console_tool())
     return tools
 
@@ -604,9 +656,535 @@ def patched(method, message, notice=None):
             meta = tool.setdefault("_meta", {})
             if isinstance(meta, dict):
                 meta.setdefault("securitySchemes", NOAUTH)
+        additions = []
+        if not any(tool.get("name") == FLEET for tool in tools):
+            additions.append(FLEET_TOOL)
         if not any(tool.get("name") == OPEN for tool in tools):
-            result["tools"] = result["tools"] + [console_tool()]
+            additions.append(console_tool())
+        if additions:
+            result["tools"] = result["tools"] + additions
     return message
+
+
+def validate_fleet_arguments(params):
+    """Strictly validate fleet_overview arguments: {}, {"scope": "current"|"all"}, or {"profile": "<name>"}."""
+    if not isinstance(params, dict):
+        return None, None, "Invalid arguments for fleet_overview. Send {}, a scope, or a profile."
+    if "arguments" not in params:
+        return "all", None, None
+    arguments = params["arguments"]
+    if type(arguments) is not dict:
+        return None, None, "Invalid arguments for fleet_overview. Send {}, a scope, or a profile."
+    keys = set(arguments.keys())
+    if not keys <= {"scope", "profile"}:
+        return None, None, "Unknown argument for fleet_overview. Only optional scope or profile is allowed."
+    if "scope" in arguments and "profile" in arguments:
+        return None, None, "Specify either scope or profile for fleet_overview, not both."
+    if "profile" in arguments:
+        profile = arguments["profile"]
+        if type(profile) is not str or not summary.NAME.fullmatch(profile):
+            return None, None, "Invalid profile for fleet_overview."
+        return "profile", profile, None
+    if "scope" not in arguments:
+        return "all", None, None
+    scope = arguments["scope"]
+    if type(scope) is not str or scope not in FLEET_SCOPES:
+        return None, None, "Invalid scope for fleet_overview. Choose current or all."
+    return scope, None, None
+
+
+def bounded_ssh_argv(argv, connect_timeout=3):
+    """Tighten ConnectTimeout on ssh invocations without mutating caller argv."""
+    if not argv or argv[0] != "ssh":
+        return list(argv)
+    updated = []
+    for item in argv:
+        if item == "ConnectTimeout=10":
+            updated.append("ConnectTimeout=%d" % connect_timeout)
+        else:
+            updated.append(item)
+    return updated
+
+
+def _safe_str(value, limit=128):
+    return value[:limit] if type(value) is str else None
+
+
+def _safe_int(value):
+    return value if type(value) is int and not isinstance(value, bool) and value >= 0 else None
+
+
+def _safe_num(value):
+    return value if type(value) in (int, float) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _safe_bool(value):
+    return value if type(value) is bool else None
+
+
+def _sanitize_server_backups(raw):
+    """Strict allowlist for care_status.backup_inventory.server_backups."""
+    if not isinstance(raw, dict):
+        return None
+    specs = (
+        ("available", _safe_bool),
+        ("engine", lambda v: _safe_str(v, 64)),
+        ("snapshot_count", _safe_int),
+        ("newest_snapshot_at", lambda v: _safe_str(v, 64)),
+        ("newest_age_seconds", _safe_num),
+        ("retention_policy", lambda v: _safe_str(v, 128)),
+        ("restore_proven", _safe_bool),
+        ("last_verified_restore_at", lambda v: _safe_str(v, 64)),
+        ("restore_note", lambda v: _safe_str(v, 256)),
+    )
+    out = {}
+    for key, check in specs:
+        if key in raw:
+            val = check(raw[key])
+            if val is not None:
+                out[key] = val
+    return out if out else None
+
+
+def _sanitize_site_backups(raw):
+    """Strict allowlist for care_status.backup_inventory.site_backups (max 32)."""
+    if not isinstance(raw, list):
+        return None
+    specs = (
+        ("untrusted_site_id", lambda v: _safe_str(v, 128)),
+        ("untrusted_domain", lambda v: _safe_str(v, 128)),
+        ("newest_capture_at", lambda v: _safe_str(v, 64)),
+        ("rpo_gap_seconds", _safe_num),
+        ("backup_present", _safe_bool),
+        ("restore_proven", _safe_bool),
+        ("last_verified_restore_at", lambda v: _safe_str(v, 64)),
+        ("app_checks_passed", _safe_bool),
+        ("status", lambda v: _safe_str(v, 32)),
+    )
+    items = []
+    for entry in raw[:32]:
+        if not isinstance(entry, dict):
+            continue
+        cleaned = {}
+        for key, check in specs:
+            if key in entry:
+                val = check(entry[key])
+                if val is not None:
+                    cleaned[key] = val
+        if cleaned:
+            items.append(cleaned)
+    return items
+
+
+def _fleet_failure_class(stderr_bytes):
+    reason = connection_error(stderr_bytes)
+    if reason == "timeout":
+        return "timeout"
+    if reason == "host-key-or-auth-refused":
+        return "refused"
+    if reason == "config-invalid":
+        return "invalid"
+    return "unreachable"
+
+
+def query_fleet_reader(argv, deadline=None, max_bytes=FLEET_MAX_BYTES, stop_event=None):
+    """Run one bounded read-only MCP fan-out against a reader command under a shared
+    overall deadline. Never returns raw SSH stderr, hostnames, IPs, keys, or secrets."""
+    if not argv:
+        return None, "invalid"
+    if deadline is None:
+        deadline = time.monotonic() + FLEET_OVERALL_TIMEOUT
+    if (stop_event is not None and stop_event.is_set()) or deadline - time.monotonic() <= 0:
+        return None, "timeout"
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError:
+        return None, "unreachable"
+    try:
+        try:
+            os.write(proc.stdin.fileno(), FLEET_REQUESTS)
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        timed_out = False
+        oversized = False
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
+            selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
+            while selector.get_map():
+                if stop_event is not None and stop_event.is_set():
+                    timed_out = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                events = selector.select(min(remaining, 0.25))
+                if not events and proc.poll() is not None:
+                    break
+                for key, _ in events:
+                    try:
+                        chunk = os.read(key.fd, 8192)
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    if key.data == "stdout":
+                        if len(stdout_buf) + len(chunk) > max_bytes:
+                            oversized = True
+                            break
+                        stdout_buf.extend(chunk)
+                    elif len(stderr_buf) < 4096:
+                        stderr_buf.extend(chunk[:4096 - len(stderr_buf)])
+                if oversized:
+                    break
+        if timed_out:
+            return None, "timeout"
+        if oversized:
+            return None, "invalid"
+        remaining = max(0.0, deadline - time.monotonic())
+        try:
+            code = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            return None, "timeout"
+    finally:
+        if proc is not None:
+            stop(proc)
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except (OSError, ValueError):
+                    pass
+
+    id_to_tool = {2: "inventory_freshness", 3: "server_overview", 4: "container_list", 5: "care_status"}
+    replies = {}
+    for raw_line in bytes(stdout_buf).splitlines():
+        message = parse(raw_line)
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            continue
+        ident = message.get("id")
+        if type(ident) is int and ident in id_to_tool and ident not in replies:
+            result = message.get("result")
+            if isinstance(result, dict) and result.get("isError", False) is False:
+                structured = result.get("structuredContent")
+                if isinstance(structured, dict):
+                    replies[id_to_tool[ident]] = structured
+    if not replies:
+        if code != 0 or stderr_buf:
+            return None, _fleet_failure_class(bytes(stderr_buf))
+        return None, "unreachable"
+    return replies, None
+
+
+def _extract_package_counts(overview):
+    if not isinstance(overview, dict):
+        return None, None
+    pkg = overview.get("package_summary")
+    if not isinstance(pkg, dict):
+        return None, None
+    valid = (
+        overview.get("package_counts_valid") is True
+        or (pkg.get("updates_known") is True
+            and pkg.get("metadata_fresh") is True
+            and pkg.get("metadata_stale") is False
+            and pkg.get("evidence_omitted") is False)
+    )
+    if not valid:
+        return None, None
+    pending = _safe_int(pkg.get("pending_updates"))
+    security = _safe_int(pkg.get("security_updates"))
+    if pending is None or security is None or security > pending:
+        return None, None
+    return pending, security
+
+
+def _extract_wordpress_and_services(overview, container_data):
+    wordpress_stacks = []
+    seen_wp = set()
+    if isinstance(overview, dict):
+        wp_fleet = overview.get("wp_fleet")
+        wp_items = wp_fleet.get("sites") if isinstance(wp_fleet, dict) else wp_fleet
+        if isinstance(wp_items, list):
+            for item in wp_items[:32]:
+                if not isinstance(item, dict):
+                    continue
+                name = (
+                    _safe_str(item.get("untrusted_name"), 128)
+                    or _safe_str(item.get("untrusted_site"), 128)
+                    or _safe_str(item.get("untrusted_domain"), 128)
+                    or _safe_str(item.get("name"), 128)
+                    or _safe_str(item.get("site"), 128)
+                    or _safe_str(item.get("domain"), 128)
+                )
+                if not name:
+                    continue
+                entry = {"untrusted_name": name, "source": "wp_fleet"}
+                domain = _safe_str(item.get("untrusted_domain") or item.get("domain"), 128)
+                if domain:
+                    entry["untrusted_domain"] = domain
+                status = _safe_str(item.get("status"), 32)
+                if status:
+                    entry["status"] = status
+                wp_ver = _safe_str(item.get("wp_version") or item.get("version"), 32)
+                if wp_ver:
+                    entry["wp_version"] = wp_ver
+                updates = item.get("updates_available")
+                if type(updates) is bool or _safe_int(updates) is not None:
+                    entry["updates_available"] = updates
+                outdated = _safe_int(item.get("plugins_outdated"))
+                if outdated is not None:
+                    entry["plugins_outdated"] = outdated
+                wordpress_stacks.append(entry)
+                seen_wp.add(name.lower())
+                if domain:
+                    seen_wp.add(domain.lower())
+
+    services_map = {}
+    containers = container_data.get("containers") if isinstance(container_data, dict) else None
+    if isinstance(containers, list):
+        for container in containers:
+            if not isinstance(container, dict):
+                continue
+            cname = _safe_str(container.get("untrusted_name"), 128) or ""
+            image = _safe_str(container.get("untrusted_image"), 128) or ""
+            state = _safe_str(container.get("untrusted_state"), 32) or "unknown"
+            labels = container.get("labels") if isinstance(container.get("labels"), dict) else {}
+            service = (
+                _safe_str(labels.get("untrusted_swarm_service"), 128)
+                or _safe_str(labels.get("untrusted_compose_service"), 128)
+                or cname
+            )
+            stack = (
+                _safe_str(labels.get("untrusted_swarm_stack"), 128)
+                or _safe_str(labels.get("untrusted_compose_project"), 128)
+                or ""
+            )
+            if service or stack:
+                key = (stack, service)
+                svc = services_map.get(key)
+                if svc is None:
+                    svc = {
+                        "untrusted_service": service,
+                        "untrusted_stack": stack,
+                        "untrusted_image": image,
+                        "running": 0,
+                        "total": 0,
+                    }
+                    services_map[key] = svc
+                svc["total"] += 1
+                if state == "running":
+                    svc["running"] += 1
+                if not svc["untrusted_image"] and image:
+                    svc["untrusted_image"] = image
+            haystack = " ".join((cname, image, service, stack)).lower()
+            if WORDPRESS_PATTERN.search(haystack):
+                wp_name = stack or service or cname
+                if wp_name and wp_name.lower() not in seen_wp and len(wordpress_stacks) < 32:
+                    seen_wp.add(wp_name.lower())
+                    wordpress_stacks.append({
+                        "untrusted_name": wp_name,
+                        "untrusted_service": service,
+                        "untrusted_image": image,
+                        "untrusted_state": state,
+                        "source": "container_list",
+                    })
+    stack_services = [services_map[k] for k in sorted(services_map)][:64]
+    return wordpress_stacks, stack_services
+
+
+def _extract_backups(care_data):
+    if not isinstance(care_data, dict):
+        return None, None
+    inventory = care_data.get("backup_inventory")
+    if not isinstance(inventory, dict):
+        return None, None
+    return (
+        _sanitize_server_backups(inventory.get("server_backups")),
+        _sanitize_site_backups(inventory.get("site_backups")),
+    )
+
+
+def summarize_connection(meta, replies, failure):
+    """Build a bounded, safe fleet summary entry for one connection.
+    Never exposes hostnames, IPs, SSH keys, or secrets."""
+    entry = {
+        "name": meta["name"],
+        "label": meta["label"],
+        "scope": meta["scope"],
+        "active": bool(meta.get("active")),
+        "status": failure if failure is not None else "partial",
+        "observed_at": None,
+        "age_seconds": None,
+        "untrusted_os": None,
+        "untrusted_os_version": None,
+        "containers_count": None,
+        "running_containers": None,
+        "pending_updates": None,
+        "security_updates": None,
+        "care_availability": None,
+        "wordpress_stacks": [],
+        "stack_services": [],
+        "server_backups": None,
+        "site_backups": None,
+    }
+    if failure is not None or not isinstance(replies, dict):
+        return entry
+
+    freshness = replies.get("inventory_freshness")
+    overview = replies.get("server_overview")
+    container_data = replies.get("container_list")
+    care_data = replies.get("care_status")
+
+    if isinstance(freshness, dict):
+        entry["observed_at"] = _safe_str(freshness.get("observed_at"), 64)
+        entry["age_seconds"] = _safe_num(freshness.get("age_seconds"))
+    if isinstance(overview, dict):
+        if entry["observed_at"] is None:
+            entry["observed_at"] = _safe_str(overview.get("observed_at"), 64)
+        host = overview.get("host")
+        if isinstance(host, dict):
+            entry["untrusted_os"] = _safe_str(host.get("untrusted_os"), 64)
+            entry["untrusted_os_version"] = _safe_str(host.get("untrusted_os_version"), 64)
+        pending, security = _extract_package_counts(overview)
+        entry["pending_updates"] = pending
+        entry["security_updates"] = security
+
+    if isinstance(container_data, dict) and isinstance(container_data.get("containers"), list):
+        containers = container_data["containers"]
+        entry["containers_count"] = len(containers)
+        entry["running_containers"] = sum(
+            1 for c in containers if isinstance(c, dict) and c.get("untrusted_state") == "running"
+        )
+
+    if isinstance(care_data, dict):
+        care_section = care_data.get("care_status")
+        if isinstance(care_section, dict):
+            entry["care_availability"] = _safe_str(care_section.get("availability"), 32)
+        server_backups, site_backups = _extract_backups(care_data)
+        entry["server_backups"] = server_backups
+        entry["site_backups"] = site_backups
+
+    wp_stacks, stack_services = _extract_wordpress_and_services(overview, container_data)
+    entry["wordpress_stacks"] = wp_stacks
+    entry["stack_services"] = stack_services
+
+    all_four = all(isinstance(replies.get(name), dict) for name in FLEET_TOOLS)
+    any_failures = any(
+        isinstance(replies.get(name), dict)
+        and (bool(replies[name].get("failures")) or bool(replies[name].get("failures_omitted")))
+        for name in FLEET_TOOLS
+    )
+    stale = isinstance(freshness, dict) and freshness.get("stale") is True
+    clock_ok = isinstance(freshness, dict) and freshness.get("reader_clock_status") == "ok"
+    entry["status"] = "live" if (all_four and not any_failures and not stale and clock_ok) else "partial"
+    return entry
+
+
+def fleet_overview_result(params, pin=None, stop_event=None):
+    """Answer fleet_overview locally by fanning out read-only queries across
+    validated connections in ~/.config/siteworthy/connections/ under one overall deadline."""
+    scope, profile, error = validate_fleet_arguments(params)
+    if error is not None:
+        return {"result": {"isError": True, "content": [{"type": "text", "text": error}]}}
+    if pin is None:
+        return {"result": {
+            "isError": True,
+            "content": [{"type": "text", "text": UNREACHABLE}],
+            "structuredContent": {"connectionError": "unconnected"},
+        }}
+    if pin.changed():
+        return {"result": changed_result()}
+
+    if pin.name:
+        all_connections = summary.list_connections(current=pin.name)
+    else:
+        all_connections = [summary.connection_metadata("default", active=True)]
+
+    omitted_connections = 0
+    if profile is not None:
+        targets = [conn for conn in all_connections if conn["name"] == profile]
+        if not targets:
+            return {"result": {
+                "isError": True,
+                "content": [{"type": "text", "text": "The requested profile is not configured locally."}],
+                "structuredContent": {"error": "unknown-profile"},
+            }}
+        scope_label = "profile:" + profile
+    elif scope == "current":
+        targets = [conn for conn in all_connections if conn.get("active")]
+        scope_label = "current"
+    else:
+        targets = list(all_connections)
+        if len(targets) > FLEET_MAX_TARGETS:
+            omitted_connections = len(targets) - FLEET_MAX_TARGETS
+            active_items = [c for c in targets if c.get("active")]
+            other_items = [c for c in targets if not c.get("active")]
+            targets = active_items + other_items[:FLEET_MAX_TARGETS - len(active_items)]
+        scope_label = "all"
+
+    overall_deadline = time.monotonic() + FLEET_OVERALL_TIMEOUT
+
+    def query_one(conn):
+        if conn.get("active"):
+            replies, failure = query_fleet_reader(pin.argv, deadline=overall_deadline, stop_event=stop_event)
+            return summarize_connection(conn, replies, failure)
+        try:
+            values = summary.connection(conn["name"])
+            cmd = bounded_ssh_argv(summary.ssh_argv(values), connect_timeout=3)
+        except (OSError, summary.Refused, ValueError):
+            return summarize_connection(conn, None, "invalid")
+        replies, failure = query_fleet_reader(cmd, deadline=overall_deadline, stop_event=stop_event)
+        return summarize_connection(conn, replies, failure)
+
+    connections = []
+    if targets:
+        workers = min(FLEET_MAX_TARGETS, len(targets))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            connections = list(pool.map(query_one, targets))
+
+    if pin.changed():
+        return {"result": changed_result()}
+
+    totals = {
+        "servers_connected": sum(1 for c in connections if c["status"] in ("live", "partial")),
+        "servers_total": len(connections),
+        "containers_running": sum(c["running_containers"] for c in connections if type(c["running_containers"]) is int),
+        "containers_total": sum(c["containers_count"] for c in connections if type(c["containers_count"]) is int),
+        "wordpress_sites": sum(len(c["wordpress_stacks"]) for c in connections),
+        "pending_updates": sum(c["pending_updates"] for c in connections if type(c["pending_updates"]) is int),
+        "security_updates": sum(c["security_updates"] for c in connections if type(c["security_updates"]) is int),
+    }
+    payload = {
+        "owner_only_notice": OWNER_ONLY_NOTICE,
+        "scope": scope_label,
+        "connections": connections,
+        "omitted_connections": omitted_connections,
+        "totals": totals,
+    }
+    if omitted_connections > 0:
+        payload["omitted_notice"] = (
+            f"{omitted_connections} configured profile(s) were omitted by the "
+            f"{FLEET_MAX_TARGETS}-profile bound; totals cover only the returned connections."
+        )
+    return {"result": {
+        "content": [{"type": "text", "text": overview_text(payload)}],
+        "structuredContent": payload,
+        "isError": False,
+        "_meta": {SESSION: pin.session},
+    }}
 
 
 def parse(line):
@@ -662,6 +1240,9 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
     source_eof = threading.Event()
     requests_done = threading.Event()
     drained = threading.Event()
+    local_inflight = 0
+    local_idle = threading.Event()
+    local_idle.set()
     failed = []
     delays = tuple(retry_backoff)
     failure = "unknown"
@@ -696,7 +1277,7 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
         return True
 
     def requests():
-        nonlocal source_done
+        nonlocal source_done, local_inflight
         try:
             for line in source:
                 if terminated.is_set():
@@ -713,6 +1294,33 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                     refused = unreachable_reply(message, read_page, changed=True)
                     if refused:
                         send(refused)
+                    continue
+                if (isinstance(message, dict) and "id" in message
+                        and message.get("method") == "tools/call"
+                        and isinstance(message.get("params"), dict)
+                        and message["params"].get("name") == FLEET):
+                    req_id = message["id"]
+                    req_params = message["params"]
+                    with state_lock:
+                        local_inflight += 1
+                        local_idle.clear()
+
+                    def dispatch_fleet(ident=req_id, params=req_params):
+                        nonlocal local_inflight
+                        try:
+                            reply = fleet_overview_result(params, pin=pin, stop_event=terminated)
+                            if not terminated.is_set():
+                                send({"jsonrpc": "2.0", "id": ident, **reply})
+                        except Exception:
+                            failed.append(True)
+                            terminated.set()
+                        finally:
+                            with state_lock:
+                                local_inflight -= 1
+                                if local_inflight == 0:
+                                    local_idle.set()
+
+                    threading.Thread(target=dispatch_fleet, daemon=True).start()
                     continue
                 reply = local(message, read_page)
                 if reply is not None:
@@ -774,6 +1382,12 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                     except (OSError, ValueError):
                         pass
             source_eof.set()
+            wait_deadline = time.monotonic() + patience
+            while not terminated.is_set() and not local_idle.is_set():
+                remaining = wait_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                local_idle.wait(min(0.1, remaining))
             requests_done.set()
 
     requests_started = False
@@ -816,12 +1430,19 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                         nonlocal mode
                         try:
                             for line in proc.stdout:
+                                first_connect = False
                                 with state_lock:
                                     if not saw_output[0]:
                                         saw_output[0] = True
                                         mode = "connected"
                                         pending.clear()
+                                        first_connect = True
                                     has_waiting = bool(waiting)
+                                if first_connect and pin is not None and pin.name:
+                                    try:
+                                        summary.accepted(pin.name)
+                                    except (OSError, summary.Refused, ValueError):
+                                        pass
                                 if not has_waiting and pin is None:
                                     write(line if line.endswith(b"\n") else line + b"\n")
                                     continue
@@ -942,6 +1563,14 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
             with state_lock:
                 got_output = saw_output[0]
             if got_output or status != 255:
+                wait_deadline = time.monotonic() + patience
+                while not terminated.is_set() and not local_idle.is_set():
+                    remaining = wait_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    local_idle.wait(min(0.1, remaining))
+                if failed or terminated.is_set():
+                    return 1
                 if status is None:
                     # The reader had to be ended here, so the session did not end cleanly.
                     return 1

@@ -182,6 +182,7 @@ const NAMED = new Set([
   'snapshot freshness', 'server overview', 'care status', 'selected operation', 'container list',
   'maintenance plan', 'maintenance case', 'supplied signed recovery', 'package transactions',
   'coverage report', 'plugin update', 'approval review',
+  'WordPress fleet', '72h cooldown & ring', 'OS updates', 'Recent rollouts', 'Server restore proof', 'Backup feed',
 ]);
 // What a row named only by its place asks, by its card: the question a person most likely has about
 // one entry in that card's list.
@@ -229,6 +230,7 @@ export type PackageSummary = {
   dpkg_known?: boolean; offer_evidence_known?: boolean; running_kernel_known?: boolean;
   untrusted_held?: string[]; held_omitted?: number; untrusted_phased_packages?: string[]; phased_packages_omitted?: number;
   untrusted_running_kernel?: string; running_kernel_omitted?: boolean;
+  untrusted_upgrade_stamp?: string; upgrade_stamp_omitted?: boolean;
 };
 export type UpdaterUnit = { name: string; service?: { main_exited_at?: string; result?: string } };
 export type Tailscale = {
@@ -308,7 +310,16 @@ export type ContainerHealth = {
   recorded: boolean; reason?: string; containers_known?: boolean;
   in_trouble?: { id?: unknown; untrusted_name: string; trouble: string; restart_count: number }[]; omitted?: number; not_inspected?: number;
 };
-export type Containers = Envelope & { containers: { untrusted_id?: unknown; untrusted_name: string; untrusted_state: string }[]; evidence_scope?: { complete?: boolean }; container_health?: unknown };
+export type ContainerRecord = {
+  untrusted_id?: unknown;
+  untrusted_name: string;
+  untrusted_state: string;
+  untrusted_image?: unknown;
+  untrusted_created_at?: unknown;
+  untrusted_volumes?: unknown;
+  labels?: unknown;
+};
+export type Containers = Envelope & { containers: ContainerRecord[]; evidence_scope?: { complete?: boolean }; container_health?: unknown };
 const containerHealthShape = (h: unknown): h is ContainerHealth => object(h) && bool(h.recorded) && (h.recorded === false ? text(h.reason)
   : bool(h.containers_known) && Array.isArray(h.in_trouble) && h.in_trouble.every(c => object(c) && text(c.untrusted_name) && text(c.trouble) && count(c.restart_count))
     && optional(h.omitted, count) && optional(h.not_inspected, count));
@@ -365,8 +376,8 @@ const unitShape = (u: unknown) => object(u) && text(u.name)
   && optional(u.service, s => object(s) && optional(s.main_exited_at, text) && optional(s.result, text));
 const summaryShape = (s: unknown) => object(s) && count(s.installed_count)
   && ['pending_updates', 'security_updates', 'held_omitted', 'phased_packages_omitted'].every(key => optional(s[key], count))
-  && ['evidence_omitted', 'updates_known', 'metadata_stale', 'metadata_fresh', 'dpkg_known', 'offer_evidence_known', 'running_kernel_known', 'running_kernel_omitted'].every(key => optional(s[key], bool))
-  && optional(s.untrusted_held, texts) && optional(s.untrusted_phased_packages, texts) && optional(s.untrusted_running_kernel, text);
+  && ['evidence_omitted', 'updates_known', 'metadata_stale', 'metadata_fresh', 'dpkg_known', 'offer_evidence_known', 'running_kernel_known', 'running_kernel_omitted', 'upgrade_stamp_omitted'].every(key => optional(s[key], bool))
+  && optional(s.untrusted_held, texts) && optional(s.untrusted_phased_packages, texts) && optional(s.untrusted_running_kernel, text) && optional(s.untrusted_upgrade_stamp, text);
 // A byte count past the safe integers is a number, not a count: the card says that figure is not
 // known rather than refusing the whole section.
 const FIGURE_FIGURES = ['root_fs', 'state_fs', 'memory', 'load', 'cpu_count'];
@@ -966,6 +977,185 @@ export function someNames(names: string[], total: number): string {
   const rest = total - shown.length;
   if (!shown.length) return `${rest} not listed`;
   return rest > 0 ? `${shown.join(', ')} and ${rest} more not listed` : shown.join(', ');
+}
+
+// ---- live container stack grouping and inspection (Sites, Changes, Recovery, Fleet lens) ----
+// Every container string is untrusted and sanitized via `plain` before leaving these helpers.
+export type StackScopeTag = 'unclassified' | 'agency' | 'owner' | 'lab';
+export type ObservedContainer = {
+  name: string;
+  state: string;
+  image: string;
+  createdAt?: string | undefined;
+  volumes: string[];
+  stackKey: string;
+  service: string;
+};
+export type GroupedStack = {
+  stackKey: string;
+  displayName: string;
+  scope: StackScopeTag;
+  containers: ObservedContainer[];
+  running: number;
+  exited: number;
+  other: number;
+  images: string[];
+  volumes: string[];
+  latestCreatedAt?: string | undefined;
+  isWordPress: boolean;
+  wpImage?: string | undefined;
+  dbImage?: string | undefined;
+  redisState?: 'running' | 'stopped' | undefined;
+  wafState?: 'running' | 'stopped' | undefined;
+  appKind: 'wordpress' | 'app' | 'infra';
+};
+
+export function stripImageDigest(image: string): string {
+  const cleaned = plain(image, 140);
+  if (!cleaned) return '';
+  if (cleaned.startsWith('sha256:')) return `sha256:${cleaned.slice(7, 19)}`;
+  const at = cleaned.indexOf('@sha256:');
+  return at > 0 ? cleaned.slice(0, at) : cleaned;
+}
+
+function inferStackFromName(name: string): { stackKey: string; service: string } {
+  const cleaned = name.replace(/^\//, '');
+  // Swarm task: <stack>_<service>.<slot>.<taskid>
+  const swarm = cleaned.match(/^([^_.][^_]*?)_([a-zA-Z0-9-]+)(?:\.[0-9]+\.[a-zA-Z0-9]+)?$/);
+  if (swarm) return { stackKey: swarm[1]!, service: swarm[2]! };
+  // Swarm standalone service: <service>.<slot>.<taskid>
+  const task = cleaned.match(/^([a-zA-Z0-9-]+)\.[0-9]+\.[a-zA-Z0-9]+$/);
+  if (task) return { stackKey: task[1]!, service: task[1]! };
+  // Compose/named container with common service suffix: <prefix>-wordpress, <prefix>-db, etc.
+  const suffixed = cleaned.match(/^(.+?)-(wordpress|wp|db|mysql|mariadb|redis|valkey|waf|coraza|app|web|worker|cron)(?:-[0-9]+)?$/i);
+  if (suffixed && suffixed[1]!.length >= 2) return { stackKey: suffixed[1]!, service: suffixed[2]!.toLowerCase() };
+  return { stackKey: cleaned, service: cleaned };
+}
+
+// Show the sanitized observed stack key directly; never synthesize customer or domain names from container names.
+export function stackDisplayName(stackKey: string): string {
+  return plain(stackKey, 80) || 'Unnamed stack';
+}
+
+const WP_IMAGE_RE = /(?:^|\/)wordpress(?:[:@]|$)|wp-?cli|wordops|bedrock/i;
+const WP_NAME_RE = /(?:^|[-_.])(wordpress|wp)(?:[-_.]|$)/i;
+const DB_RE = /(?:^|\/)(mysql|mariadb|percona|postgres|postgresql)(?:[:@]|$)|(?:^|[-_.])(mysql|mariadb|db|database|postgres)(?:[-_.]|$)/i;
+const REDIS_RE = /(?:^|\/)(redis|valkey|keydb)(?:[:@]|$)|(?:^|[-_.])(redis|valkey|cache)(?:[-_.]|$)/i;
+const WAF_RE = /waf|coraza|modsecurity|owasp|crs/i;
+const INFRA_RE = /^(monitoring|dokploy|caddy|traefik|grafana|prometheus|loki|alloy|cadvisor|node-exporter|promtail|shared-mysql|mysql|ntfy|cloudflared|portainer|watchtower|restic|registry|minio|versitygw|worker-\d+)$/i;
+
+export function groupContainerStacks(records: readonly ContainerRecord[]): GroupedStack[] {
+  const byStack = new Map<string, ObservedContainer[]>();
+  for (const rec of records) {
+    const name = plain(rec.untrusted_name, 120);
+    if (!name) continue;
+    const state = plain(rec.untrusted_state, 24) || 'unknown';
+    const image = typeof rec.untrusted_image === 'string' ? stripImageDigest(rec.untrusted_image) : '';
+    const createdRaw = typeof rec.untrusted_created_at === 'string' ? rec.untrusted_created_at : undefined;
+    const createdAt = createdRaw && whenZ(createdRaw) !== 'unknown time' ? createdRaw : undefined;
+    const volumes = Array.isArray(rec.untrusted_volumes)
+      ? rec.untrusted_volumes.filter((v): v is string => typeof v === 'string').map(v => plain(v, 80)).filter(Boolean)
+      : [];
+    const labels = object(rec.labels) ? rec.labels : undefined;
+    const swarmStack = typeof labels?.untrusted_swarm_stack === 'string' ? plain(labels.untrusted_swarm_stack, 80) : '';
+    const composeProject = typeof labels?.untrusted_compose_project === 'string' ? plain(labels.untrusted_compose_project, 80) : '';
+    const composeService = typeof labels?.untrusted_compose_service === 'string' ? plain(labels.untrusted_compose_service, 60) : '';
+    const swarmService = typeof labels?.untrusted_swarm_service === 'string' ? plain(labels.untrusted_swarm_service, 60) : '';
+    const inferred = inferStackFromName(name);
+    const stackKey = swarmStack || composeProject || inferred.stackKey;
+    const service = composeService || swarmService || inferred.service;
+    const item: ObservedContainer = { name, state, image, createdAt, volumes, stackKey, service };
+    const list = byStack.get(stackKey);
+    if (list) list.push(item);
+    else byStack.set(stackKey, [item]);
+  }
+  const stacks: GroupedStack[] = [];
+  for (const [stackKey, containers] of byStack) {
+    let running = 0;
+    let exited = 0;
+    let other = 0;
+    const imagesSet = new Set<string>();
+    const volumesSet = new Set<string>();
+    let latestCreatedAt: string | undefined;
+    let latestMs = -Infinity;
+    let wpImage: string | undefined;
+    let dbImage: string | undefined;
+    let redisState: 'running' | 'stopped' | undefined;
+    let wafState: 'running' | 'stopped' | undefined;
+    let wpHit = WP_NAME_RE.test(stackKey);
+    for (const c of containers) {
+      if (c.state === 'running') running++;
+      else if (c.state === 'exited') exited++;
+      else other++;
+      if (c.image) imagesSet.add(c.image);
+      for (const v of c.volumes) volumesSet.add(v);
+      if (c.createdAt) {
+        const ms = Date.parse(c.createdAt);
+        if (Number.isFinite(ms) && ms > latestMs) {
+          latestMs = ms;
+          latestCreatedAt = c.createdAt;
+        }
+      }
+      if (WP_IMAGE_RE.test(c.image) || WP_NAME_RE.test(c.name) || WP_NAME_RE.test(c.service)) {
+        wpHit = true;
+        if (!wpImage && c.image) wpImage = c.image;
+      }
+      if (DB_RE.test(c.image) || DB_RE.test(c.service) || DB_RE.test(c.name)) {
+        if (!dbImage && c.image) dbImage = c.image;
+      }
+      if (REDIS_RE.test(c.image) || REDIS_RE.test(c.service) || REDIS_RE.test(c.name)) {
+        redisState = c.state === 'running' ? 'running' : (redisState ?? 'stopped');
+      }
+      if (WAF_RE.test(c.image) || WAF_RE.test(c.service) || WAF_RE.test(c.name)) {
+        wafState = c.state === 'running' ? 'running' : (wafState ?? 'stopped');
+      }
+    }
+    const isWordPress = wpHit;
+    const appKind: GroupedStack['appKind'] = isWordPress ? 'wordpress'
+      : INFRA_RE.test(stackKey) ? 'infra'
+      : (volumesSet.size > 0 || /site|app|blog|cms|shop|web|ghost|directus|strapi|emdash/i.test(stackKey)) ? 'app'
+      : 'infra';
+    stacks.push({
+      stackKey,
+      displayName: stackDisplayName(stackKey),
+      scope: 'unclassified',
+      containers,
+      running,
+      exited,
+      other,
+      images: [...imagesSet],
+      volumes: [...volumesSet],
+      latestCreatedAt,
+      isWordPress,
+      wpImage,
+      dbImage,
+      redisState,
+      wafState,
+      appKind,
+    });
+  }
+  return stacks;
+}
+
+export function detectWordPressStacks(records: readonly ContainerRecord[]): GroupedStack[] {
+  return groupContainerStacks(records).filter(s => s.isWordPress);
+}
+
+export function detectLiveSites(records: readonly ContainerRecord[]): GroupedStack[] {
+  return groupContainerStacks(records).filter(s => s.appKind === 'wordpress' || s.appKind === 'app');
+}
+
+export function statefulVolumes(records: readonly ContainerRecord[]): string[] {
+  const seen = new Set<string>();
+  for (const rec of records) {
+    if (!Array.isArray(rec.untrusted_volumes)) continue;
+    for (const v of rec.untrusted_volumes) {
+      if (typeof v !== 'string') continue;
+      const clean = plain(v, 80);
+      if (clean) seen.add(clean);
+    }
+  }
+  return [...seen];
 }
 
 // The Overview tab as a page model. Reads go in; cards come out. The words (ok, attention,
@@ -2095,11 +2285,199 @@ function serverChangesCard(all: All): Unbadged {
   });
 }
 
-export const CHANGES_READS = ['inventory_freshness', 'selected_operation', 'server_overview'] as const;
+type StackUpdateHistoryItem = { label: string; detail: string; at?: string | undefined; tone: Tone };
+type CooldownQueueItem = { label: string; detail: string; tone: Tone };
+type StackUpdatesParsed =
+  | { state: 'absent' }
+  | { state: 'odd' }
+  | { state: 'unrecorded'; reason: string }
+  | { state: 'read'; ringLine: string; cooldownHours: number; queue: CooldownQueueItem[]; recent: StackUpdateHistoryItem[] };
+
+function suText(rec: Record<string, unknown>, keys: readonly string[], width = 64): string {
+  for (const key of keys) {
+    const v = rec[key];
+    if (typeof v === 'string') {
+      const cleaned = plain(v, width);
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
+}
+
+function parseStackUpdates(o: ServerOverview, zone: string): StackUpdatesParsed {
+  const raw: unknown = (o as { stack_updates?: unknown }).stack_updates;
+  if (raw === undefined || raw === null) return { state: 'absent' };
+  if (!object(raw)) return { state: 'odd' };
+  if (raw.recorded === false || raw.available === false) {
+    return { state: 'unrecorded', reason: suText(raw, ['reason'], 64) || 'not-enrolled' };
+  }
+  const cooldownHours = count(raw.cooldown_hours) ? raw.cooldown_hours : 72;
+  let ringLine = '';
+  const ringObj = raw.rolling_ring ?? raw.ring_status;
+  if (typeof ringObj === 'string') {
+    ringLine = plain(ringObj, 120);
+  } else if (object(ringObj)) {
+    const order = Array.isArray(ringObj.order)
+      ? ringObj.order.filter((x): x is string => typeof x === 'string').map(x => plain(x, 32)).filter(Boolean)
+      : [];
+    const current = suText(ringObj, ['current_ring', 'current', 'ring'], 32);
+    const status = suText(ringObj, ['status', 'state'], 32);
+    const stages = Array.isArray(ringObj.stages) ? ringObj.stages : [];
+    const stageParts = stages.flatMap(st => {
+      if (!object(st)) return [];
+      const n = suText(st, ['ring', 'name'], 24);
+      const s = suText(st, ['status', 'state'], 24);
+      return n ? [s ? `${n} (${s})` : n] : [];
+    });
+    if (stageParts.length) ringLine = stageParts.join(' → ');
+    else if (order.length) ringLine = [order.join(' → '), current ? `current: ${current}` : '', status].filter(Boolean).join(' · ');
+    else ringLine = [current ? `ring ${current}` : '', status].filter(Boolean).join(' · ');
+  } else if (Array.isArray(raw.ring_order)) {
+    ringLine = raw.ring_order.filter((x): x is string => typeof x === 'string').map(x => plain(x, 24)).filter(Boolean).join(' → ');
+  } else if (Array.isArray(raw.rings)) {
+    const stageParts = raw.rings.flatMap(st => {
+      if (typeof st === 'string') return [plain(st, 24)].filter(Boolean);
+      if (!object(st)) return [];
+      const n = suText(st, ['ring', 'name'], 24);
+      const s = suText(st, ['status', 'state'], 24);
+      return n ? [s ? `${n} (${s})` : n] : [];
+    });
+    ringLine = stageParts.join(' → ');
+  }
+
+  const rawQueue = raw.cooldown_queue ?? raw.pending_queue ?? raw.queued_updates;
+  if (rawQueue !== undefined && !Array.isArray(rawQueue)) return { state: 'odd' };
+  const queue: CooldownQueueItem[] = [];
+  for (const item of rawQueue ?? []) {
+    if (!object(item)) return { state: 'odd' };
+    const name = suText(item, ['name', 'component', 'stack', 'untrusted_name'], 48) || 'Queued update';
+    const target = suText(item, ['target_version', 'to', 'version'], 32);
+    const status = suText(item, ['status', 'state'], 32);
+    const rem = count(item.remaining_hours) ? `${item.remaining_hours}h left` : '';
+    const eligibleAt = suText(item, ['eligible_at'], 40);
+    const eligibleText = eligibleAt && whenZ(eligibleAt) !== 'unknown time' ? `eligible ${localTime(eligibleAt, zone)}` : '';
+    const sec = item.security === true;
+    const detail = [target ? `→ ${target}` : '', sec ? 'security' : '', status || rem || eligibleText || `${cooldownHours}h cooldown`].filter(Boolean).join(' · ');
+    queue.push({ label: name, detail, tone: sec ? 'attention' : 'neutral' });
+  }
+
+  const rawRecent = raw.recent_updates ?? raw.history ?? raw.rollouts;
+  if (rawRecent !== undefined && !Array.isArray(rawRecent)) return { state: 'odd' };
+  const recent: StackUpdateHistoryItem[] = [];
+  for (const item of rawRecent ?? []) {
+    if (!object(item)) return { state: 'odd' };
+    const name = suText(item, ['name', 'stack', 'target', 'component', 'untrusted_name'], 48) || 'Stack update';
+    const kind = suText(item, ['kind', 'category'], 20);
+    const from = suText(item, ['from', 'from_version'], 28);
+    const to = suText(item, ['to', 'to_version', 'version'], 28);
+    const ver = from && to ? `${from} → ${to}` : to;
+    const atRaw = suText(item, ['completed_at', 'updated_at', 'at'], 40);
+    const atShown = atRaw && whenZ(atRaw) !== 'unknown time' ? localTime(atRaw, zone) : '';
+    const outcome = suText(item, ['outcome', 'status'], 24);
+    const tone: Tone = /fail|error|rolled[-_ ]?back/i.test(outcome) ? 'failed'
+      : /warn|attention|pending|uncertain/i.test(outcome) ? 'attention'
+      : 'neutral';
+    const detail = [kind, ver, atShown, outcome].filter(Boolean).join(' · ') || 'Recorded update';
+    recent.push({ label: name, detail, at: atShown ? atRaw : undefined, tone });
+  }
+
+  return { state: 'read', ringLine, cooldownHours, queue, recent };
+}
+
+function stackUpdatesCard(all: All): Unbadged {
+  return card('stack-updates', 'Recent stack updates', ['server_overview', 'container_list'], all, () => {
+    const ov = value(all, 'server_overview');
+    const list = value(all, 'container_list');
+    const parsed = parseStackUpdates(ov, all.zone);
+    if (parsed.state === 'odd') return notKnown('The server sent recent stack update history in a shape this console does not know.');
+
+    const rows: CardRow[] = [];
+    // 1. OS updates: unattended upgrade stamp + apt-daily-upgrade.service + cached pending/security counts.
+    const pkg = packagesOf(ov);
+    const u = updateCounts(pkg);
+    const stampRaw = pkg.known && pkg.p.upgrade_stamp_omitted !== true && typeof pkg.p.untrusted_upgrade_stamp === 'string'
+      ? pkg.p.untrusted_upgrade_stamp : undefined;
+    const stampLocal = stampRaw && whenZ(stampRaw) !== 'unknown time' ? localTime(stampRaw, all.zone) : undefined;
+    const execution = section(ov, 'updater_execution');
+    const aptUnit = execution.state === 'read' && execution.value.known && execution.value.snapshot_stale !== true
+      ? execution.value.units.find(x => x.name === 'apt-daily-upgrade.service') : undefined;
+    const aptRaw = aptUnit?.service?.main_exited_at;
+    const aptLocal = aptRaw && whenZ(aptRaw) !== 'unknown time' ? localTime(aptRaw, all.zone) : undefined;
+    const aptResult = plain(aptUnit?.service?.result, 24);
+
+    const osParts: string[] = [];
+    if (stampLocal) osParts.push(`unattended ${stampLocal}`);
+    if (aptLocal) osParts.push(`apt-daily-upgrade ${aptLocal}${aptResult ? ` (${aptResult})` : ''}`);
+    if (u.known) osParts.push(`${u.pending} pending${u.security ? ` · ${u.security} security` : ''}`);
+    const osTone: Tone = u.known && u.security > 0 ? 'attention' : (aptResult && aptResult !== 'success' ? 'attention' : 'neutral');
+    rows.push(row('OS updates', osParts.length ? osParts.join(' · ') : 'Not known on this snapshot', osTone));
+    if (stampLocal && stampRaw) rows.push(...utcProof('OS unattended stamp', stampRaw, all.zone));
+    if (aptLocal && aptRaw) rows.push(...utcProof('apt-daily-upgrade exit', aptRaw, all.zone));
+
+    // 2. 72h Cooldown & Rolling-Ring Queue (v0.24 stack_updates when enrolled).
+    if (parsed.state === 'read') {
+      const ringText = parsed.ringLine || 'Ring not reported';
+      const queueSummary = parsed.queue.length
+        ? `${counted(parsed.queue.length, 'update', 'updates')} in ${parsed.cooldownHours}h cooldown`
+        : `0 queued (${parsed.cooldownHours}h cooldown)`;
+      rows.push(row('72h cooldown & ring', `${ringText} · ${queueSummary}`, parsed.queue.some(q => q.tone === 'attention') ? 'attention' : 'neutral'));
+      for (const q of parsed.queue.slice(0, 6)) rows.push(row(`Cooldown: ${q.label}`, q.detail, q.tone));
+      for (const r of parsed.recent.slice(0, 6)) {
+        rows.push(row(r.label, r.detail, r.tone));
+        if (r.at) rows.push(...utcProof(`${r.label} time`, r.at, all.zone));
+      }
+    } else if (parsed.state === 'unrecorded') {
+      rows.push(row('72h cooldown & ring', `Awaiting stack-updates feed (${parsed.reason})`));
+    } else {
+      rows.push(row('72h cooldown & ring', 'Awaiting stack-updates feed'));
+    }
+
+    // 3. Docker / Swarm Stack Rollouts from live container_list.
+    const stacks = groupContainerStacks(list.containers).sort((a, b) => {
+      const aMs = a.latestCreatedAt ? Date.parse(a.latestCreatedAt) : -Infinity;
+      const bMs = b.latestCreatedAt ? Date.parse(b.latestCreatedAt) : -Infinity;
+      return bMs !== aMs ? bMs - aMs : a.displayName.localeCompare(b.displayName);
+    });
+    for (const stack of stacks.slice(0, 10)) {
+      const imgSummary = stack.images.length
+        ? stack.images.slice(0, 2).join(', ') + (stack.images.length > 2 ? ` +${stack.images.length - 2}` : '')
+        : 'image not listed';
+      const created = stack.latestCreatedAt ? `created ${localTime(stack.latestCreatedAt, all.zone)}` : '';
+      const countSummary = `${stack.running}/${stack.containers.length} running`;
+      rows.push(row(stack.displayName, [imgSummary, created, countSummary].filter(Boolean).join(' · ')));
+      if (stack.latestCreatedAt) rows.push(...utcProof(`${stack.displayName} created`, stack.latestCreatedAt, all.zone));
+    }
+    if (stacks.length > 10) rows.push(row('More stacks', String(stacks.length - 10)));
+
+    const tone = worstTone(rows.map(r => r.tone));
+    const figure = stacks.length ? String(stacks.length) : parsed.state === 'read' && parsed.recent.length ? String(parsed.recent.length) : 'OS only';
+    const caption = stacks.length
+      ? `${stacks.length === 1 ? 'live stack' : 'live stacks'} observed${parsed.state === 'read' && parsed.queue.length ? ` · ${parsed.queue.length} in 72h hold` : ''}`
+      : parsed.state === 'read' && parsed.recent.length
+        ? (parsed.recent.length === 1 ? 'recent update recorded' : 'recent updates recorded')
+        : 'no Docker stacks observed in container list';
+    const note = parsed.state === 'read'
+      ? 'Combines OS unattended upgrades, v0.24 72h cooldown & rolling-ring status, and live Docker/Swarm stack rollouts.'
+      : 'OS upgrades and live Docker/Swarm container rollouts observed from this snapshot. 72h cooldown queue and rolling-ring tracking await v0.24 enrollment.';
+    return {
+      figure,
+      caption,
+      rows,
+      tone,
+      note,
+      question: {
+        label: 'Review stack updates',
+        question: 'Summarize the recent OS and Docker/Swarm stack updates shown here, what is waiting in the 72h cooldown or rolling ring, and what needs owner review next. Make no changes.',
+      },
+    };
+  });
+}
+
+export const CHANGES_READS = ['inventory_freshness', 'selected_operation', 'server_overview', 'container_list'] as const;
 export function changesPage(reads: Reads, zone = UTC): Page {
   const all = checkAll(reads, { selected_operation: stricter }, zone);
   const cards: Card[] = [
-    waitingCard(all), heldBackCard(all), scheduledCard(all), doneCard(all), serverChangesCard(all),
+    waitingCard(all), stackUpdatesCard(all), heldBackCard(all), scheduledCard(all), doneCard(all), serverChangesCard(all),
   ].map(c => ({ ...c, badge: badge(c.state, c.tone) }));
   // A reader older than the weekly count sends no recent_window (headlineCards).
   const op = all.selected_operation;
@@ -2338,11 +2716,262 @@ function sitesProtectionCard(all: All): Unbadged {
   });
 }
 
-export const SITES_READS = ['inventory_freshness', 'server_overview', 'care_status'] as const;
+type WpFleetSite = {
+  label: string;
+  core: string;
+  php: string;
+  db: string;
+  redis: string;
+  cron: string;
+  mail: string;
+  waf: string;
+  plugins?: number | undefined;
+  themes?: number | undefined;
+  securityUpdates: number;
+  routineUpdates: number;
+  cooldown: string;
+  advisories: number;
+  mitigations: number;
+  tone: Tone;
+};
+type WpFleetParsed =
+  | { state: 'absent' }
+  | { state: 'odd' }
+  | { state: 'unrecorded'; reason: string }
+  | { state: 'read'; sites: WpFleetSite[]; securityTotal: number; routineTotal: number; advisoriesTotal: number; mitigationsTotal: number; cooldownSummary: string };
+
+const WP_PREVIEW_ASK = {
+  label: 'Preview Update / Approval Plan',
+  question: 'Prepare a read-only rehearsed-update and approval-card preview for the WordPress sites shown here, including 72h cooldown eligibility, backups, and restore-proof prerequisites. Make no changes.',
+};
+
+function wpFleetText(rec: Record<string, unknown>, keys: readonly string[], width = 48): string {
+  for (const key of keys) {
+    const v = rec[key];
+    if (typeof v === 'string') {
+      const cleaned = plain(v, width);
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
+}
+
+function wpFleetCount(rec: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const v = rec[key];
+    if (count(v)) return v;
+  }
+  return undefined;
+}
+
+function wpFleetHealthLabel(rec: Record<string, unknown>, statusKeys: readonly string[], boolKeys: readonly string[], okWord: string, badWord: string): { text: string; degraded: boolean } {
+  const s = wpFleetText(rec, statusKeys, 24);
+  if (s) {
+    const low = s.toLowerCase();
+    return { text: s, degraded: /fail|err|down|unhealthy|missed|stale|broken|stop/i.test(low) };
+  }
+  for (const key of boolKeys) {
+    if (typeof rec[key] === 'boolean') return { text: rec[key] ? okWord : badWord, degraded: !rec[key] };
+  }
+  return { text: '', degraded: false };
+}
+
+function wpFleetParse(o: ServerOverview): WpFleetParsed {
+  const raw: unknown = (o as { wp_fleet?: unknown }).wp_fleet;
+  if (raw === undefined || raw === null) return { state: 'absent' };
+  if (!object(raw)) return { state: 'odd' };
+  if (raw.recorded === false || raw.available === false) {
+    return { state: 'unrecorded', reason: wpFleetText(raw, ['reason'], 64) || 'not-enrolled' };
+  }
+  if (!Array.isArray(raw.sites)) return { state: 'odd' };
+  const sites: WpFleetSite[] = [];
+  let securitySum = 0;
+  let routineSum = 0;
+  let advisoriesSum = 0;
+  let mitigationsSum = 0;
+  let eligibleCount = 0;
+  let holdingCount = 0;
+  for (const entry of raw.sites) {
+    if (!object(entry)) return { state: 'odd' };
+    const label = wpFleetText(entry, ['untrusted_domain', 'domain', 'untrusted_name', 'name', 'untrusted_site_id', 'site_id'], 64) || 'WordPress site';
+    const core = wpFleetText(entry, ['untrusted_core_version', 'core_version', 'wp_version'], 24);
+    const php = wpFleetText(entry, ['untrusted_php_version', 'php_version'], 24);
+    const db = wpFleetText(entry, ['untrusted_db_version', 'db_version', 'mysql_version'], 32);
+    const redis = wpFleetHealthLabel(entry, ['redis_status', 'redis'], ['redis_ok', 'redis_healthy'], 'Redis ok', 'Redis degraded');
+    const cron = wpFleetHealthLabel(entry, ['wp_cron_status', 'cron_status'], ['wp_cron_ok', 'cron_ok'], 'WP-Cron ok', 'WP-Cron overdue');
+    const mail = wpFleetHealthLabel(entry, ['mail_status'], ['mail_ok'], 'Mail ok', 'Mail issue');
+    const waf = wpFleetHealthLabel(entry, ['waf_status'], ['waf_active', 'waf_ok'], 'WAF active', 'WAF inactive');
+    const plugins = wpFleetCount(entry, ['plugin_count', 'plugins_total', 'plugins']);
+    const themes = wpFleetCount(entry, ['theme_count', 'themes_total', 'themes']);
+    const securityUpdates = wpFleetCount(entry, ['security_updates', 'security_update_count']) ?? 0;
+    const routineUpdates = wpFleetCount(entry, ['routine_updates', 'routine_update_count'])
+      ?? Math.max(0, (wpFleetCount(entry, ['pending_updates', 'pending_update_count']) ?? 0) - securityUpdates);
+    const advisories = wpFleetCount(entry, ['advisories', 'advisory_count', 'unshielded_vulns', 'vulnerability_count']) ?? 0;
+    const mitigations = wpFleetCount(entry, ['mitigations', 'mitigations_active', 'shields_active']) ?? 0;
+    const cooldownText = wpFleetText(entry, ['cooldown_status', 'cooldown'], 32);
+    const cooldownHours = wpFleetCount(entry, ['cooldown_remaining_hours']);
+    let cooldown = cooldownText;
+    if (!cooldown && typeof entry.cooldown_eligible === 'boolean') {
+      cooldown = entry.cooldown_eligible ? '72h cooldown clear' : cooldownHours !== undefined ? `72h cooldown (${cooldownHours}h left)` : 'holding in 72h cooldown';
+    }
+    if (entry.cooldown_eligible === true || /clear|eligible|ready/i.test(cooldown)) eligibleCount++;
+    else if (entry.cooldown_eligible === false || /hold|wait|cooling/i.test(cooldown)) holdingCount++;
+
+    const status = wpFleetText(entry, ['status', 'health'], 24).toLowerCase();
+    const unshielded = advisories > mitigations;
+    const degraded = redis.degraded || cron.degraded || mail.degraded || /warn|attention|degraded/i.test(status);
+    const failed = /fail|critical|down|error/i.test(status) || (unshielded && advisories > 0);
+    const tone: Tone = failed ? 'failed'
+      : (securityUpdates > 0 || advisories > 0 || degraded) ? 'attention'
+      : (core || php || status === 'ok' || status === 'healthy') ? 'ok'
+      : 'neutral';
+    securitySum += securityUpdates;
+    routineSum += routineUpdates;
+    advisoriesSum += advisories;
+    mitigationsSum += mitigations;
+    sites.push({
+      label, core, php, db,
+      redis: redis.text, cron: cron.text, mail: mail.text, waf: waf.text,
+      plugins, themes, securityUpdates, routineUpdates, cooldown, advisories, mitigations, tone,
+    });
+  }
+  const securityTotal = wpFleetCount(raw, ['security_updates_total']) ?? securitySum;
+  const routineTotal = wpFleetCount(raw, ['routine_updates_total']) ?? routineSum;
+  const advisoriesTotal = wpFleetCount(raw, ['advisories_total']) ?? advisoriesSum;
+  const mitigationsTotal = wpFleetCount(raw, ['mitigations_active']) ?? mitigationsSum;
+  const eligible = wpFleetCount(raw, ['cooldown_eligible_count']) ?? eligibleCount;
+  const holding = wpFleetCount(raw, ['cooldown_holding_count']) ?? holdingCount;
+  const cooldownSummary = eligible || holding ? `${eligible} eligible · ${holding} in 72h hold` : '';
+  return { state: 'read', sites, securityTotal, routineTotal, advisoriesTotal, mitigationsTotal, cooldownSummary };
+}
+
+function wpStackRowValue(stack: GroupedStack): { value: string; tone: Tone } {
+  const parts: string[] = [];
+  if (stack.wpImage) parts.push(stack.wpImage);
+  if (stack.dbImage) parts.push(stack.dbImage);
+  if (stack.redisState) parts.push(`Redis ${stack.redisState}`);
+  if (stack.wafState) parts.push(`OWASP WAF ${stack.wafState}`);
+  const total = stack.containers.length;
+  parts.push(stack.exited || stack.other
+    ? `${stack.running}/${total} running${stack.exited ? ` · ${stack.exited} exited` : ''}${stack.other ? ` · ${stack.other} other` : ''}`
+    : `${stack.running}/${total} running`);
+  const wpDown = stack.containers.some(c => /(?:wordpress|wp|mysql|mariadb|db)/i.test(c.service + ' ' + c.name) && c.state !== 'running');
+  return { value: parts.join(' · '), tone: wpDown ? 'attention' : 'neutral' };
+}
+
+function wpFleetCard(all: All): Unbadged {
+  return card('wp-fleet', 'WordPress fleet', ['server_overview', 'container_list'], all, () => {
+    const o = value(all, 'server_overview');
+    const list = value(all, 'container_list');
+    const parsed = wpFleetParse(o);
+    if (parsed.state === 'odd') return notKnown('The server sent WordPress fleet data in a shape this console does not know.');
+
+    const detected = detectWordPressStacks(list.containers);
+
+    if (parsed.state === 'read' && parsed.sites.length > 0) {
+      const rows: CardRow[] = [];
+      if (parsed.securityTotal > 0 || parsed.routineTotal > 0 || parsed.cooldownSummary) {
+        const updateSummary = [
+          parsed.securityTotal ? `${parsed.securityTotal} security` : '0 security',
+          `${parsed.routineTotal} routine`,
+          parsed.cooldownSummary,
+        ].filter(Boolean).join(' · ');
+        rows.push(row('Available updates', updateSummary, parsed.securityTotal > 0 ? 'attention' : 'neutral'));
+      }
+      if (parsed.advisoriesTotal > 0 || parsed.mitigationsTotal > 0) {
+        const unshielded = parsed.advisoriesTotal > parsed.mitigationsTotal;
+        rows.push(row('Advisories & mitigations',
+          `${counted(parsed.advisoriesTotal, 'advisory', 'advisories')} · ${counted(parsed.mitigationsTotal, 'mitigation', 'mitigations')} active`,
+          unshielded ? 'failed' : parsed.advisoriesTotal > 0 ? 'attention' : 'ok'));
+      }
+      const listedKeys = new Set<string>();
+      for (const s of parsed.sites.slice(0, 10)) {
+        listedKeys.add(s.label.toLowerCase());
+        const runtime = [
+          s.core ? `WP ${s.core}` : '',
+          s.php ? `PHP ${s.php}` : '',
+          s.db ? `DB ${s.db}` : '',
+          s.redis,
+          s.cron,
+          s.mail,
+          s.waf,
+        ].filter(Boolean);
+        const inventory = [
+          s.plugins !== undefined ? counted(s.plugins, 'plugin', 'plugins') : '',
+          s.themes !== undefined ? counted(s.themes, 'theme', 'themes') : '',
+          s.securityUpdates ? `${s.securityUpdates} security upd` : '',
+          s.routineUpdates ? `${s.routineUpdates} routine upd` : '',
+          s.cooldown,
+          s.advisories ? `${counted(s.advisories, 'advisory', 'advisories')}${s.mitigations ? ` (${s.mitigations} shielded)` : ''}` : '',
+        ].filter(Boolean);
+        rows.push(row(s.label, [...runtime, ...inventory].join(' · ') || 'Observed in fleet snapshot', s.tone));
+      }
+      // Also surface any live WP Docker stacks not yet named in wp_fleet.
+      const extra = detected.filter(d => !listedKeys.has(d.displayName.toLowerCase()) && !listedKeys.has(d.stackKey.toLowerCase()));
+      for (const stack of extra.slice(0, 6)) {
+        const summary = wpStackRowValue(stack);
+        rows.push(row(stack.displayName, `${summary.value} · container-only`, summary.tone));
+        if (stack.volumes.length) rows.push(proof(`${stack.displayName} volumes`, stack.volumes.join(', ')));
+      }
+      const totalSites = parsed.sites.length + extra.length;
+      const tones = rows.map(r => r.tone);
+      const tone = worstTone(tones);
+      return {
+        figure: String(totalSites),
+        caption: `${totalSites === 1 ? 'WordPress site' : 'WordPress sites'}${parsed.securityTotal ? ` · ${parsed.securityTotal} security waiting` : ''}`,
+        rows,
+        tone,
+        note: extra.length
+          ? 'Combines v0.24 WordPress fleet inventory with live Docker WordPress stacks. Preview creates no server changes.'
+          : 'Observed from the saved WordPress fleet snapshot. Preview creates no server changes.',
+        question: WP_PREVIEW_ASK,
+      };
+    }
+
+    if (detected.length > 0) {
+      const rows: CardRow[] = [];
+      for (const stack of detected.slice(0, 10)) {
+        const summary = wpStackRowValue(stack);
+        rows.push(row(stack.displayName, summary.value, summary.tone));
+        if (stack.volumes.length) rows.push(proof(`${stack.displayName} volumes`, stack.volumes.join(', ')));
+        rows.push(proof(`${stack.displayName} stack`, `${stack.stackKey} (${stack.containers.map(c => c.name).slice(0, 4).join(', ')})`));
+      }
+      if (detected.length > 10) rows.push(row('More WordPress stacks', String(detected.length - 10)));
+      const enrolledNote = parsed.state === 'unrecorded'
+        ? `Live WordPress stacks observed from Docker containers. WordPress-internal plugin, theme, and update inventory awaits v0.24 fleet-snapshot enrollment (${parsed.reason}).`
+        : 'Live WordPress stacks observed from Docker containers. WordPress-internal plugin, theme, and update inventory awaits v0.24 fleet-snapshot enrollment.';
+      return {
+        figure: String(detected.length),
+        caption: detected.length === 1 ? 'live WordPress stack detected' : 'live WordPress stacks detected',
+        rows,
+        tone: worstTone(rows.map(r => r.tone)),
+        note: enrolledNote,
+        question: WP_PREVIEW_ASK,
+      };
+    }
+
+    if (all.partial) {
+      return noEvidence('No WP sites', 'detected on this host',
+        'No WordPress containers or fleet snapshot are present on this host yet. Switch to a host serving WordPress or enroll the v0.24 fleet snapshot.',
+        WP_PREVIEW_ASK.label,
+        'Which WordPress sites run on this host, and what would a rehearsed update and approval-card preview require?');
+    }
+    return {
+      figure: '0',
+      caption: 'WordPress stacks detected',
+      rows: [],
+      tone: 'neutral',
+      empty: 'No WordPress containers or v0.24 fleet snapshot were observed on this host. Managed WordPress sites appear here automatically when detected.',
+      question: WP_PREVIEW_ASK,
+    };
+  });
+}
+
+export const SITES_READS = ['inventory_freshness', 'server_overview', 'care_status', 'container_list'] as const;
 
 export function sitesPage(reads: Reads, zone = UTC): Page {
   const all = checkAll(reads, {}, zone);
-  const unbadged = [sitesListCard(all), sitesProtectionCard(all)];
+  const unbadged = [wpFleetCard(all), sitesListCard(all), sitesProtectionCard(all)];
   const cards: Card[] = unbadged.map(c => ({ ...c, badge: badge(c.state, c.tone) }));
   const olderSites = all.server_overview.state === 'read' && !('sites' in all.server_overview.value);
   const headline = headlineFor(headlineCards(cards, 'declared-sites', olderSites), all, () => {
@@ -2569,15 +3198,311 @@ function recoveryWindowCard(all: All): Unbadged {
   });
 }
 
+type ServerBackupParsed =
+  | { state: 'absent' }
+  | { state: 'odd' }
+  | { state: 'unrecorded'; reason: string }
+  | {
+    state: 'read';
+    backend: string;
+    snapshotCount?: number | undefined;
+    newestAge?: number | undefined;
+    newestAt?: string | undefined;
+    retention: string;
+    hosts: string[];
+    restoreProven: boolean;
+    restoreFailed: boolean;
+    lastRestoreAt?: string | undefined;
+    restoreSummary: string;
+  };
+
+type SiteBackupRow = {
+  label: string;
+  captures?: number | undefined;
+  newestAt?: string | undefined;
+  rpoGapSeconds?: number | undefined;
+  restoreProven: boolean;
+  restoreFailed: boolean;
+  lastRestoreAt?: string | undefined;
+  appChecks: string;
+};
+
+type SiteBackupsParsed =
+  | { state: 'absent' }
+  | { state: 'odd' }
+  | { state: 'unrecorded'; reason: string }
+  | { state: 'read'; sites: SiteBackupRow[] };
+
+function recText(rec: Record<string, unknown>, keys: readonly string[], width = 64): string {
+  for (const key of keys) {
+    const v = rec[key];
+    if (typeof v === 'string') {
+      const cleaned = plain(v, width);
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
+}
+
+function recCount(rec: Record<string, unknown>, keys: readonly string[]): number | undefined {
+  for (const key of keys) {
+    const v = rec[key];
+    if (count(v)) return v;
+  }
+  return undefined;
+}
+
+function recTexts(v: unknown, width = 48): string[] {
+  if (!Array.isArray(v)) return [];
+  return v.filter((x): x is string => typeof x === 'string').map(x => plain(x, width)).filter(Boolean);
+}
+
+function backupInventoryOf(c: Care): { state: 'absent' } | { state: 'odd' } | { state: 'read'; value: Record<string, unknown> } {
+  const raw: unknown = (c as { backup_inventory?: unknown }).backup_inventory;
+  if (raw === undefined || raw === null) return { state: 'absent' };
+  return object(raw) ? { state: 'read', value: raw } : { state: 'odd' };
+}
+
+function parseServerBackups(c: Care): ServerBackupParsed {
+  const inv = backupInventoryOf(c);
+  if (inv.state !== 'read') return inv;
+  const raw = inv.value.server_backups;
+  if (raw === undefined || raw === null) return { state: 'absent' };
+  if (!object(raw)) return { state: 'odd' };
+  if (raw.recorded === false || raw.available === false) {
+    return { state: 'unrecorded', reason: recText(raw, ['reason'], 64) || 'not-enrolled' };
+  }
+  const backend = recText(raw, ['engine', 'backend', 'provider', 'repository_type', 'repository'], 48) || 'Not reported';
+  const snapshotCount = recCount(raw, ['snapshot_count', 'snapshots_count', 'count']);
+  const newestAge = finite(raw.newest_age_seconds) && (raw.newest_age_seconds as number) >= 0 ? (raw.newest_age_seconds as number)
+    : finite(raw.latest_age_seconds) && (raw.latest_age_seconds as number) >= 0 ? (raw.latest_age_seconds as number)
+    : undefined;
+  const newestRaw = recText(raw, ['newest_snapshot_at', 'latest_snapshot_at', 'last_snapshot_at'], 40);
+  const newestAt = newestRaw && whenZ(newestRaw) !== 'unknown time' ? newestRaw : undefined;
+  const retention = recText(raw, ['retention_policy', 'retention'], 64);
+  const hosts = recTexts(raw.hosts_covered ?? raw.hosts, 48);
+  const restoreStatus = recText(raw, ['restore_status', 'restore_proof_status'], 32).toLowerCase();
+  const restoreFailed = /fail|error/i.test(restoreStatus) || raw.restore_passed === false;
+  const restoreProven = !restoreFailed && (raw.restore_proven === true || raw.restore_verified === true || restoreStatus === 'verified' || restoreStatus === 'passed');
+  const lastRestoreRaw = recText(raw, ['last_verified_restore_at', 'restore_verified_at'], 40);
+  const lastRestoreAt = lastRestoreRaw && whenZ(lastRestoreRaw) !== 'unknown time' ? lastRestoreRaw : undefined;
+  const restoreSummary = recText(raw, ['restore_summary', 'restore_note'], 80);
+  return { state: 'read', backend, snapshotCount, newestAge, newestAt, retention, hosts, restoreProven, restoreFailed, lastRestoreAt, restoreSummary };
+}
+
+function parseSiteBackups(c: Care): SiteBackupsParsed {
+  const inv = backupInventoryOf(c);
+  if (inv.state !== 'read') return inv;
+  const raw = inv.value.site_backups;
+  if (raw === undefined || raw === null) return { state: 'absent' };
+  if (object(raw) && (raw.recorded === false || raw.available === false)) {
+    return { state: 'unrecorded', reason: recText(raw, ['reason'], 64) || 'not-enrolled' };
+  }
+  const items = Array.isArray(raw) ? raw : object(raw) && Array.isArray(raw.sites) ? raw.sites : undefined;
+  if (!items) return { state: 'odd' };
+  const sites: SiteBackupRow[] = [];
+  for (const item of items) {
+    if (!object(item)) return { state: 'odd' };
+    const label = recText(item, ['untrusted_domain', 'domain', 'untrusted_name', 'name', 'site_id', 'untrusted_site_id'], 64) || 'Site';
+    const captures = recCount(item, ['sealed_captures', 'capture_count', 'snapshot_count', 'count']);
+    const newestRaw = recText(item, ['newest_capture_at', 'latest_capture_at', 'last_backup_at'], 40);
+    const newestAt = newestRaw && whenZ(newestRaw) !== 'unknown time' ? newestRaw : undefined;
+    const rpoGapSeconds = finite(item.rpo_gap_seconds) && (item.rpo_gap_seconds as number) >= 0 ? (item.rpo_gap_seconds as number) : undefined;
+    const restoreStatus = recText(item, ['restore_status', 'restore_proof_status'], 32).toLowerCase();
+    const restoreFailed = /fail|error/i.test(restoreStatus) || item.restore_passed === false;
+    const restoreProven = !restoreFailed && (item.restore_proven === true || item.restore_verified === true || restoreStatus === 'verified' || restoreStatus === 'passed');
+    const lastRestoreRaw = recText(item, ['last_verified_restore_at', 'restore_verified_at'], 40);
+    const lastRestoreAt = lastRestoreRaw && whenZ(lastRestoreRaw) !== 'unknown time' ? lastRestoreRaw : undefined;
+    const checksArr = recTexts(item.application_checks, 32);
+    const appChecks = checksArr.length ? checksArr.join(', ') : recText(item, ['application_checks_summary', 'checks_summary'], 64);
+    sites.push({ label, captures, newestAt, rpoGapSeconds, restoreProven, restoreFailed, lastRestoreAt, appChecks });
+  }
+  return { state: 'read', sites };
+}
+
+const SERVER_BACKUP_ASK = {
+  label: 'Plan server backup check',
+  question: 'How should we verify server-level backups and run a matching restore proof check for this host? Keep this read-only.',
+};
+
+const SITE_BACKUP_ASK = {
+  label: 'Plan per-site backup check',
+  question: 'How should we enroll per-site backups and verify matching application restore checks for each live site? Keep this read-only.',
+};
+
+function serverBackupsCard(all: All): Unbadged {
+  return card('server-backups', 'Server-level backups', ['care_status', 'server_overview', 'container_list'], all, () => {
+    const c = value(all, 'care_status');
+    const o = value(all, 'server_overview');
+    const list = value(all, 'container_list');
+    const parsed = parseServerBackups(c);
+    if (parsed.state === 'odd') return notKnown('The server sent server-level backup inventory in a shape this console does not know.');
+
+    const volumes = statefulVolumes(list.containers);
+    const host = hostNameOf(o) ?? 'Host not named';
+
+    if (parsed.state === 'read') {
+      const rows: CardRow[] = [row('Repository', parsed.backend)];
+      if (parsed.newestAge !== undefined) rows.push(row('Newest snapshot', `${humanAge(parsed.newestAge)} ago`));
+      else if (parsed.newestAt) {
+        rows.push(row('Newest snapshot', localTime(parsed.newestAt, all.zone)), ...utcProof('Newest snapshot', parsed.newestAt, all.zone));
+      } else {
+        rows.push(row('Newest snapshot', 'Not recorded'));
+      }
+      if (parsed.retention) rows.push(row('Retention', parsed.retention));
+      if (parsed.hosts.length) rows.push(row('Hosts covered', parsed.hosts.join(', ')));
+      if (volumes.length) rows.push(proof('Observed Docker volumes', volumes.slice(0, 8).join(', ') + (volumes.length > 8 ? ` +${volumes.length - 8} more` : '')));
+
+      const restoreText = parsed.restoreFailed
+        ? `Failed${parsed.restoreSummary ? ` · ${parsed.restoreSummary}` : ''}`
+        : parsed.restoreProven
+          ? [parsed.lastRestoreAt ? `Verified ${localTime(parsed.lastRestoreAt, all.zone)}` : 'Verified', parsed.restoreSummary].filter(Boolean).join(' · ')
+          : 'Unproven — backup exists, restore not verified';
+      const restoreTone: Tone = parsed.restoreFailed ? 'failed' : parsed.restoreProven ? 'ok' : 'attention';
+      rows.push(row('Server restore proof', restoreText, restoreTone));
+      if (parsed.lastRestoreAt) rows.push(...utcProof('Server restore proof', parsed.lastRestoreAt, all.zone));
+
+      const countNum = parsed.snapshotCount;
+      const figure = countNum !== undefined ? String(countNum) : 'Tracked';
+      const caption = countNum !== undefined
+        ? `${countNum === 1 ? 'server snapshot' : 'server snapshots'} · ${parsed.restoreProven ? 'restore verified' : 'restore unproven'}`
+        : parsed.restoreProven ? 'server backups · restore verified' : 'server backups · restore unproven';
+      const tone: Tone = parsed.restoreFailed ? 'failed' : parsed.restoreProven && (countNum === undefined || countNum > 0) ? 'ok' : 'attention';
+      return {
+        figure,
+        caption,
+        rows,
+        tone,
+        note: 'Server-level backup layer. Backup creation is tracked separately from verified restore proof.',
+        question: SERVER_BACKUP_ASK,
+      };
+    }
+
+    if (all.partial && volumes.length === 0) {
+      return noEvidence('Not enrolled', 'server backup feed',
+        'Server-level backup inventory is not enrolled on this reader yet, and no Docker volumes were listed in the container snapshot. Backups alone never prove recovery.',
+        SERVER_BACKUP_ASK.label,
+        'How should we check server-level backups and verify a matching restore on this host?');
+    }
+
+    const feedNote = parsed.state === 'unrecorded' ? `Server backup feed not enrolled yet (${parsed.reason})` : 'Server backup feed not enrolled yet';
+    const volText = volumes.length
+      ? `${volumes.length} (${volumes.slice(0, 4).join(', ')}${volumes.length > 4 ? ` +${volumes.length - 4} more` : ''})`
+      : 'None listed in container snapshot';
+    const rows: CardRow[] = [
+      row('Connected host', host),
+      row('Backup feed', feedNote),
+      row('Stateful volumes observed', volText),
+      row('Server restore proof', 'Unproven — backup creation does not prove recovery'),
+    ];
+    if (volumes.length > 4) rows.push(proof('All observed volumes', volumes.join(', ')));
+    return {
+      figure: 'Not enrolled',
+      caption: 'server backup feed',
+      rows,
+      tone: 'neutral',
+      note: 'Server-level snapshot count, retention, and restore verification appear here once v0.24 backup inventory is enrolled.',
+      question: SERVER_BACKUP_ASK,
+    };
+  });
+}
+
+function siteBackupsCard(all: All): Unbadged {
+  return card('site-backups', 'Per-site backups', ['care_status', 'server_overview', 'container_list'], all, () => {
+    const c = value(all, 'care_status');
+    const list = value(all, 'container_list');
+    const parsed = parseSiteBackups(c);
+    if (parsed.state === 'odd') return notKnown('The server sent per-site backup inventory in a shape this console does not know.');
+
+    if (parsed.state === 'read') {
+      if (parsed.sites.length === 0) {
+        return {
+          figure: '0',
+          caption: 'sites reported in enrolled per-site backup feed',
+          rows: [row('Per-site backup feed', 'Enrolled · 0 sites reported')],
+          tone: 'neutral',
+          empty: '0 sites reported in enrolled per-site backup feed. Backups alone never prove recovery.',
+          question: SITE_BACKUP_ASK,
+        };
+      }
+      const rows: CardRow[] = [];
+      let provenCount = 0;
+      let failedCount = 0;
+      for (const s of parsed.sites) {
+        if (s.restoreProven) provenCount++;
+        if (s.restoreFailed) failedCount++;
+      }
+      for (const s of parsed.sites.slice(0, 10)) {
+        const capturePart = s.captures !== undefined
+          ? `${counted(s.captures, 'sealed capture', 'sealed captures')}${s.newestAt ? ` (${localTime(s.newestAt, all.zone)})` : ''}`
+          : s.newestAt ? `capture ${localTime(s.newestAt, all.zone)}` : 'captures not counted';
+        const rpoPart = s.rpoGapSeconds !== undefined ? `RPO gap ${humanAge(s.rpoGapSeconds)}` : '';
+        const proofPart = s.restoreFailed
+          ? 'Restore proof: failed'
+          : s.restoreProven
+            ? `Restore proven${s.lastRestoreAt ? ` ${localTime(s.lastRestoreAt, all.zone)}` : ''}${s.appChecks ? ` (${s.appChecks})` : ''}`
+            : 'Restore proof: unproven (backup created only)';
+        const rowTone: Tone = s.restoreFailed ? 'failed' : s.restoreProven ? 'ok' : 'attention';
+        rows.push(row(s.label, [capturePart, rpoPart, proofPart].filter(Boolean).join(' · '), rowTone));
+        if (s.lastRestoreAt) rows.push(...utcProof(`${s.label} restore`, s.lastRestoreAt, all.zone));
+      }
+      if (parsed.sites.length > 10) rows.push(row('More sites', String(parsed.sites.length - 10)));
+      const total = parsed.sites.length;
+      const tone: Tone = failedCount > 0 ? 'failed' : provenCount === total ? 'ok' : 'attention';
+      return {
+        figure: `${provenCount} of ${total}`,
+        caption: provenCount === total ? 'sites with verified restore proof' : 'sites with verified restore proof · backups alone are not proof',
+        rows,
+        tone,
+        note: 'Per-site sealed captures and application-checked restores are shown separately from server-level snapshots.',
+        question: SITE_BACKUP_ASK,
+      };
+    }
+
+    const liveSites = detectLiveSites(list.containers);
+    if (liveSites.length > 0) {
+      const feedReason = parsed.state === 'unrecorded' ? `per-site backup feed not enrolled yet: ${parsed.reason}` : 'per-site backup feed not enrolled yet';
+      const rows: CardRow[] = [];
+      for (const site of liveSites.slice(0, 8)) {
+        const volPart = site.volumes.length
+          ? `Volumes: ${site.volumes.slice(0, 3).join(', ')}${site.volumes.length > 3 ? ` +${site.volumes.length - 3}` : ''}`
+          : 'Volumes: none listed in container snapshot';
+        rows.push(row(site.displayName, `${volPart} · Restore proof: unproven (${feedReason})`));
+        if (site.volumes.length > 3) rows.push(proof(`${site.displayName} volumes`, site.volumes.join(', ')));
+      }
+      if (liveSites.length > 8) rows.push(row('More live sites', String(liveSites.length - 8)));
+      return {
+        figure: String(liveSites.length),
+        caption: `${liveSites.length === 1 ? 'live site' : 'live sites'} · backup feed not enrolled`,
+        rows,
+        tone: 'neutral',
+        note: 'Per-site sealed captures, RPO gaps, and verified application restore checks appear here once v0.24 backup inventory is enrolled. Backups alone never prove recovery.',
+        question: SITE_BACKUP_ASK,
+      };
+    }
+
+    return noEvidence('Not enrolled', 'per-site backup feed',
+      'No per-site backup inventory is enrolled on this reader yet, and no site stacks were detected in the container snapshot. Backups alone never prove recovery.',
+      SITE_BACKUP_ASK.label,
+      'How should we enroll per-site backups and verify matching application restore checks for sites on this server?');
+  });
+}
+
 // Neither the age of a care check nor a receipt-log timestamp identifies the exact copy
 // that was restored at an arbitrary past time.
 const RECOVERY_LIMITS = 'The tested copy and its age at a past time are unknown from these counts. Ask the operator for the exact downloaded copy, application checks and when that proof became available.';
 
-export const RECOVERY_READS = ['inventory_freshness', 'care_status', 'selected_operation'] as const;
+export const RECOVERY_READS = ['inventory_freshness', 'care_status', 'selected_operation', 'server_overview', 'container_list'] as const;
 
 export function recoveryPage(reads: Reads, zone = UTC): Page {
   const all = checkAll(reads, {}, zone);
-  const unbadged = [recoveryRestoreProofCard(all), recoveryRollbackCustodyCard(all), recoveryWindowCard(all)];
+  const unbadged = [
+    recoveryRestoreProofCard(all),
+    serverBackupsCard(all),
+    siteBackupsCard(all),
+    recoveryRollbackCustodyCard(all),
+    recoveryWindowCard(all),
+  ];
   const cards: Card[] = unbadged.map(c => ({ ...c, badge: badge(c.state, c.tone) }));
   const headline = headlineFor(cards, all, () => {
     const tones = cards.map(c => c.tone);
