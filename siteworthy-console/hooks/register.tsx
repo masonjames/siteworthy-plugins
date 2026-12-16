@@ -13,7 +13,7 @@ import type { ApprovalView, ConsoleTab, ConsoleView } from '../types'
 // drawn from the same page models as the HTML console. core.ts imports the judgement below back
 // from this file. Neither file reads the other's bindings while loading, so the cycle is safe in
 // either load order.
-import { ALL_READS as CARD_READS, containerDetails, type ContainerDetail, LOAD_LINE, localTime, pairedServiceImageRefusal, PROOF, SERVICE_IMAGE_REFUSAL, SHAPES, TABS, TAB_READS, askFor, badgeTone, hostCoverage, headlineMark, keepsProofBack, markOf, markSVG, pageFor, rowAsk, rowsShown, serverLabelOf, setApart, type BuiltTab, type Card, type Mark, type Containers, type Page, type ReadResult, type Reads, type Tone } from './core'
+import { ALL_READS as CARD_READS, containerDetails, type ContainerDetail, type DokployProjects, LOAD_LINE, localTime, pairedServiceImageRefusal, PROOF, SERVICE_IMAGE_REFUSAL, SHAPES, TABS, TAB_READS, askFor, badgeTone, hostCoverage, headlineMark, keepsProofBack, markOf, markSVG, pageFor, rowAsk, rowsShown, serverLabelOf, setApart, type BuiltTab, type Card, type Mark, type Containers, type Page, type ReadResult, type Reads, type Tone } from './core'
 
 const PLUGIN = 'siteworthy-console'
 const PANE_ID = 'siteworthy'
@@ -68,7 +68,7 @@ export function atLeast(version: string | undefined, minimum: string): boolean {
 // host_packages is never read: the package facts the cards show are the server overview's
 // package_summary, and the full read is too large for this client on a real host. care_events is
 // never read either: no card uses it.
-export const READS = ['inventory_freshness', 'server_overview', 'care_status', 'selected_operation', 'container_list'] as const
+export const READS = ['inventory_freshness', 'server_overview', 'care_status', 'selected_operation', 'container_list', 'dokploy_projects'] as const
 type ReadTool = (typeof READS)[number]
 export const OWN_READS = new Set(READS.map(tool => PREFIX + tool))
 // Every read the core's page model names must be one this console may make: a read added to the
@@ -1042,7 +1042,7 @@ const row = atom({ plugin: 'siteworthy-console', key: 'row' } as const, 0)
 // tag reads as absent, and any value that is not a built tab is the Overview (builtTab).
 const tabKept = atom({ plugin: 'siteworthy-console', key: 'tab' } as const, 'overview' as ConsoleTab, { shape: 'built-tab-v1' })
 
-type Loaded = { freshness?: Freshness; overview?: Overview; care?: Care; operation?: Operation; containers?: Containers }
+type Loaded = { freshness?: Freshness; overview?: Overview; care?: Care; operation?: Operation; containers?: Containers; dokploy?: DokployProjects }
 // `at`: when the call was made, on the engine clock. A throttled read says which limit held it
 // back (`limit`) and when it could be made (`until`).
 type Read<T> = { data?: T; error: string; throttled?: boolean; limit?: 'budget' | 'spacing'; until?: number; at?: number }
@@ -1181,7 +1181,7 @@ const hidden = (which: ConsoleView) => state.missingTools.has(viewTool(which))
 // selected_operation in U5, container_list later); its refusal is -32602 "Invalid params" with the
 // hint "unknown tool name; call tools/list for the advertised names".
 export function missingTool(tool: string, text: string): boolean {
-  return (tool === 'care_status' || tool === 'selected_operation' || tool === 'container_list') && /unknown tool|Invalid params|not advertised/i.test(text)
+  return (tool === 'care_status' || tool === 'selected_operation' || tool === 'container_list' || tool === 'dokploy_projects') && /unknown tool|Invalid params|not advertised/i.test(text)
 }
 // The engine refuses a tool result larger than it hands on ("Error: result (786,268 characters)
 // exceeds maximum allowed tokens. Output has been saved to …"); the count and the path vary.
@@ -1420,7 +1420,7 @@ function reload($: EngineInterface) {
 
 // Where each read's accepted value is kept and the drawings it must survive first. A read added
 // to READS needs an entry in both; it is then kept, cleared and shown on the cards like the rest.
-const HELD: Record<ReadTool, keyof Loaded> = { inventory_freshness: 'freshness', server_overview: 'overview', care_status: 'care', selected_operation: 'operation', container_list: 'containers' }
+const HELD: Record<ReadTool, keyof Loaded> = { inventory_freshness: 'freshness', server_overview: 'overview', care_status: 'care', selected_operation: 'operation', container_list: 'containers', dokploy_projects: 'dokploy' }
 const DRAW: Record<ReadTool, (v: Envelope) => unknown> = {
   inventory_freshness: v => drawFreshness(v as Freshness),
   server_overview: v => drawOverview(v as Overview),
@@ -1429,6 +1429,9 @@ const DRAW: Record<ReadTool, (v: Envelope) => unknown> = {
   // The Server tab's containers: its shape only, the core's own check of the members its card reads.
   container_list: v => {
     if (!SHAPES.container_list(v as Envelope & Record<string, unknown>)) throw new Error('container list shape')
+  },
+  dokploy_projects: v => {
+    if (!SHAPES.dokploy_projects(v as Envelope & Record<string, unknown>)) throw new Error('dokploy projects shape')
   },
 }
 const held = (tool: ReadTool): Envelope | undefined => state.data[HELD[tool]]

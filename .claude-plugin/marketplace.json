@@ -5,7 +5,7 @@
   },
   "metadata": {
     "description": "Check a public website for free or review saved care records with an agency invite.",
-    "version": "0.24.0"
+    "version": "0.25.0"
   },
   "plugins": [
     {

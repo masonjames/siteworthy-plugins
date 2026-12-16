@@ -114,3 +114,42 @@ operator the exact JSON `head` to keep. Use `care-chain-verify` offline
 with kept heads as `--anchor`. For `unknown`, give the reason. Missing
 or unknown means no head available. Never substitute a receipt, log or
 run reference. No reader runs a backup, schedules work or sends reports.
+
+## Guided care plan setup
+
+When `care_status` reports `not_configured`, or when a member or owner
+asks how to set up a Care Plan, walk them through a short draft.
+
+Ask at most four short questions, or propose sensible starting defaults
+so they can confirm or adjust in one reply:
+
+1. Target site or app (`wordpress` or `container-app-sql-v1`), using a
+   safe identifier matching `[a-z0-9][a-z0-9.-]*` (such as
+   `acme-site.example` or `example-app`).
+2. Backup max age (starting default: `24h`).
+3. Restore-proof cadence in whole-hour Go duration (starting default: `720h`).
+4. Required post-restore app check label (starting default: `healthz-200`).
+
+Always validate `--target` against `[a-z0-9][a-z0-9.-]*` and single-quote
+it in every command (for example `--target 'acme-site.example'`). If a
+candidate value comes from any `untrusted_*` field (such as
+`dokploy_apps[].untrusted_name` or `non_wp_apps[].untrusted_stack`) and
+fails `[a-z0-9][a-z0-9.-]*`, Figaro MUST NOT place it into any command;
+ask the owner for a safe identifier instead.
+
+Return a clean, copyable, secret-free **Care Plan Proposal** listing
+those four choices, followed by the exact offline operator commands for
+the server owner to review and pin on the server:
+
+```sh
+siteworthy care-plan init --target 'acme-site.example' --kind wordpress --backup-max-age 24h --restore-proof-cadence 720h --app-check healthz-200 --out /etc/siteworthy/care-plan.json
+siteworthy care-plan verify --file /etc/siteworthy/care-plan.json
+```
+
+Adapt `--kind` to `container-app-sql-v1` when the target is a
+containerized SQL app instead of WordPress. Keep passwords, API tokens,
+private keys and customer records out of the proposal and commands.
+
+State clearly that Figaro is read-only and makes no changes. A proposal
+has no effect until the server owner reviews, pins and enables it on the
+server and a later `care_status` read reports the declared plan live.

@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The launcher's own rules (its version, the release note) come from summary.py, the
@@ -142,24 +143,56 @@ KNOWN_TOOLS = frozenset(summary.CHECK_TOOLS) | {OPEN, FLEET, "fleet_summary", "f
 # Delays (seconds) before each retry when the reader exits 255 before sending any byte.
 RETRY_BACKOFF = (0.5, 1.5)
 FLEET_OVERALL_TIMEOUT = 5.0
+FLEET_OPTIONAL_GRACE = 1.0
 FLEET_MAX_TARGETS = 8
 FLEET_MAX_BYTES = 2 * 1024 * 1024
-FLEET_TOOLS = ("inventory_freshness", "server_overview", "container_list", "care_status")
+FLEET_CORE_TOOLS = ("inventory_freshness", "server_overview", "container_list", "care_status")
+FLEET_TOOLS = FLEET_CORE_TOOLS + ("dokploy_projects",)
+FLEET_MAX_DOKPLOY_APPS = 64
+FLEET_MAX_TOTAL_DOKPLOY_APPS = 256
+FLEET_MAX_NON_WP_APPS = 32
+FLEET_MAX_DOKPLOY_DOMAINS = 4
 FLEET_REQUESTS = b"".join(json.dumps(message, separators=(",", ":")).encode() + b"\n" for message in (
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": summary.PROTOCOL, "capabilities": {},
         "clientInfo": {"name": "siteworthy-fleet", "version": "1"}}},
     {"jsonrpc": "2.0", "method": "notifications/initialized"},
-    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-     "params": {"name": "inventory_freshness", "arguments": {}}},
-    {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-     "params": {"name": "server_overview", "arguments": {}}},
-    {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-     "params": {"name": "container_list", "arguments": {}}},
-    {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-     "params": {"name": "care_status", "arguments": {}}},
+    *(
+        {"jsonrpc": "2.0", "id": idx, "method": "tools/call",
+         "params": {"name": tool_name, "arguments": {}}}
+        for idx, tool_name in enumerate(FLEET_TOOLS, start=2)
+    ),
 ))
 WORDPRESS_PATTERN = re.compile(r"wordpress|(?:^|[-_./:])wp(?:[-_./:]|$)")
+DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+STATUS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,31}$")
+IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+IMAGE_DIGEST_RE = re.compile(r"@[a-z0-9][a-z0-9._+-]*:[a-fA-F0-9]+$")
+INFRA_IMAGE_NAMES = frozenset({
+    "caddy", "traefik", "dokploy", "prometheus", "grafana", "loki", "promtail",
+    "cadvisor", "node-exporter", "node_exporter", "alertmanager", "watchtower",
+    "portainer", "portainer-ce", "portainer-ee", "siteworthy", "cloudflared",
+    "tailscale", "tailscaled", "infra-agent", "restic",
+    "socket-proxy", "docker-socket-proxy", "registry", "buildkit",
+})
+INFRA_STACK_NAMES = frozenset({
+    "dokploy", "monitoring", "edge", "traefik", "caddy", "platform",
+    "infra", "siteworthy", "portainer", "logging",
+})
+INFRA_PREFIXES = (
+    "dokploy-", "dokploy_", "siteworthy-", "siteworthy_",
+    "traefik-", "traefik_", "monitoring-", "monitoring_",
+)
+INFRA_IMAGE_PREFIXES = (
+    "dokploy/", "siteworthy/", "prom/node-exporter", "grafana/loki",
+    "grafana/promtail", "grafana/grafana", "gcr.io/cadvisor",
+)
+DB_HELPER_IMAGE_NAMES = frozenset({
+    "postgres", "postgresql", "mysql", "mariadb", "redis", "valkey",
+    "memcached", "mongo", "mongodb", "adminer", "phpmyadmin", "pgadmin",
+    "pgadmin4", "busybox", "alpine",
+})
 
 
 class ConnectionPin:
@@ -441,6 +474,25 @@ def overview_text(data):
     return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
+def _compact_summary_section(section, list_fields):
+    """Drop bulky array fields from wp_fleet/stack_updates with explicit omission markers."""
+    if not isinstance(section, dict):
+        return False
+    compacted = False
+    for field in list_fields:
+        if field not in section:
+            continue
+        value = section[field]
+        if isinstance(value, list) and len(value) == 0:
+            continue
+        section.pop(field)
+        section[field + "_omitted"] = len(value) if isinstance(value, list) else True
+        compacted = True
+    if compacted:
+        section["brief_compacted"] = True
+    return compacted
+
+
 def limited_overview(message):
     """Keep the reader's failure and add whole groups in priority order.
     The reader cannot know the final ID, session or local upgrade note."""
@@ -461,9 +513,20 @@ def limited_overview(message):
         data.setdefault("reader_message", data["message"])
     # Never split an advisory from its licences. Keep exposed and served
     # counts when the actual findings or paths cannot fit.
-    for key, detail in (("webroot_check", ("served", "unknown", "untrusted_origin")), ("exposure", ("sites",))):
+    for key, detail in (
+        ("webroot_check", ("served", "unknown", "untrusted_origin")),
+        ("exposure", ("sites",)),
+    ):
         if isinstance(data.get(key), dict):
             data[key] = {k: v for k, v in data[key].items() if k not in detail}
+    for key, list_fields in (
+        ("wp_fleet", ("sites",)),
+        ("stack_updates", ("recent_updates", "pending_queue", "cooldown_queue")),
+    ):
+        if isinstance(data.get(key), dict):
+            section = dict(data[key])
+            _compact_summary_section(section, list_fields)
+            data[key] = section
     for group in (
         ("reader_message",), ("notice", "observed_at", "reader_clock_status"),
         ("server_label", "site_label", "boundary"), ("reboot_status", "reboot_status_reason"),
@@ -473,7 +536,8 @@ def limited_overview(message):
         ("advisory",), ("maintenance_case",), ("plugin_update", "plugin_update_approval"),
         ("security_offers",), ("receipt_log", "maintenance", "local_recovery", "supplied_signed_recovery"),
         ("reader_version", "reader_version_known", "runtime_observation_stale"),
-        ("dokploy_projects_known", "dokploy_view", "dokploy_coverage", "counts"), ("sites",),
+        ("dokploy_projects_known", "dokploy_view", "dokploy_coverage", "counts"),
+        ("wp_fleet",), ("stack_updates",), ("sites",),
     ):
         additions = {k: data[k] for k in group if k in data}
         if not additions:
@@ -483,6 +547,16 @@ def limited_overview(message):
         if len(frame(message)) > OVERVIEW_LIMIT:
             for key in additions:
                 del limited[key]
+            if len(group) == 1 and group[0] in ("wp_fleet", "stack_updates"):
+                section = additions[group[0]]
+                if isinstance(section, dict) and "notice" in section:
+                    fallback = {k: v for k, v in section.items() if k != "notice"}
+                    fallback["notice_omitted"] = True
+                    fallback["brief_compacted"] = True
+                    limited[group[0]] = fallback
+                    block["text"] = overview_text(limited)
+                    if len(frame(message)) > OVERVIEW_LIMIT:
+                        del limited[group[0]]
     block["text"] = overview_text(limited)
 
 
@@ -547,6 +621,39 @@ def bound_overview(message):
     block["text"] = overview_text(data)
     if len(frame(message)) <= OVERVIEW_LIMIT:
         return
+    # Preserve compact wp_fleet and stack_updates summaries before dropping into size-limit error.
+    trimmed_summaries = False
+    for key, list_fields in (
+        ("wp_fleet", ("sites",)),
+        ("stack_updates", ("recent_updates", "pending_queue", "cooldown_queue")),
+    ):
+        if _compact_summary_section(data.get(key), list_fields):
+            trimmed_summaries = True
+    if trimmed_summaries:
+        block["text"] = overview_text(data)
+        if len(frame(message)) <= OVERVIEW_LIMIT:
+            return
+    # Final fallback before size-limit error: drop wp_fleet/stack_updates notice only if needed to fit.
+    saved_notices = {}
+    for key in ("wp_fleet", "stack_updates"):
+        section = data.get(key)
+        if isinstance(section, dict) and "notice" in section:
+            saved_notices[key] = (section["notice"], "brief_compacted" in section, section.get("brief_compacted"))
+            section.pop("notice")
+            section["notice_omitted"] = True
+            section["brief_compacted"] = True
+    if saved_notices:
+        block["text"] = overview_text(data)
+        if len(frame(message)) <= OVERVIEW_LIMIT:
+            return
+        for key, (orig_notice, had_compacted, orig_compacted) in saved_notices.items():
+            section = data[key]
+            section["notice"] = orig_notice
+            section.pop("notice_omitted", None)
+            if had_compacted:
+                section["brief_compacted"] = orig_compacted
+            else:
+                section.pop("brief_compacted", None)
     limited_overview(message)
 
 
@@ -722,6 +829,140 @@ def _safe_bool(value):
     return value if type(value) is bool else None
 
 
+def _strip_control_chars(value):
+    """Strip ASCII/Unicode control characters while turning line breaks and tabs into spaces."""
+    return "".join(
+        " " if ch in ("\r", "\n", "\t") else ch
+        for ch in value
+        if ch in ("\r", "\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127 and unicodedata.category(ch) not in ("Cc", "Cf", "Cs"))
+    )
+
+
+def _clean_text(value, limit=128):
+    """Strip ASCII/Unicode control characters and collapse whitespace."""
+    if type(value) is not str:
+        return None
+    cleaned = " ".join(_strip_control_chars(value).split())
+    return cleaned[:limit] if cleaned else None
+
+
+def _sanitize_domain(raw):
+    """Return a clean lowercase domain name with scheme, path, query, credentials, port and control chars stripped."""
+    if isinstance(raw, dict):
+        raw = raw.get("untrusted_host") or raw.get("host") or raw.get("untrusted_domain") or raw.get("domain")
+    if type(raw) is not str:
+        return None
+    cleaned = _strip_control_chars(raw).strip()
+    if not cleaned:
+        return None
+    cleaned = cleaned.split()[0]
+    if "://" in cleaned:
+        scheme, rest = cleaned.split("://", 1)
+        if scheme.lower() not in ("http", "https"):
+            return None
+        cleaned = rest
+    elif cleaned.startswith("//"):
+        cleaned = cleaned[2:]
+    authority, _, rest = cleaned.partition("/")
+    if "@" in authority:
+        cleaned = authority.rsplit("@", 1)[1]
+    elif ":" in authority and "@" in rest:
+        return None
+    else:
+        cleaned = authority
+    for sep in ("?", "#"):
+        if sep in cleaned:
+            cleaned = cleaned.split(sep, 1)[0]
+    if ":" in cleaned:
+        host_part, port_part = cleaned.split(":", 1)
+        if not port_part.isdigit():
+            return None
+        cleaned = host_part
+    host = cleaned.rstrip(".").lower()
+    if not host or len(host) > 128 or IPV4_RE.fullmatch(host) or not DOMAIN_RE.fullmatch(host):
+        return None
+    tld = host.rsplit(".", 1)[-1]
+    if not any("a" <= ch <= "z" for ch in tld):
+        return None
+    return host
+
+
+def _sanitize_status(raw):
+    cleaned = _clean_text(raw, 32)
+    if cleaned and STATUS_RE.fullmatch(cleaned):
+        return cleaned.lower()
+    return "unknown"
+
+
+def _sanitize_image(raw):
+    """Return sanitized image:tag without scheme, registry credentials, digests, query or control chars."""
+    if type(raw) is not str:
+        return ""
+    cleaned = _strip_control_chars(raw).strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return ""
+    if "://" in cleaned:
+        cleaned = cleaned.split("://", 1)[1]
+    if "/" in cleaned:
+        first, rest = cleaned.split("/", 1)
+        if "@" in first:
+            first = first.rsplit("@", 1)[1]
+        elif ":" in first:
+            _, port_part = first.split(":", 1)
+            if not port_part.isdigit():
+                return ""
+            rest_no_qf = rest.split("?", 1)[0].split("#", 1)[0]
+            if "@" in rest and not IMAGE_DIGEST_RE.search(rest_no_qf):
+                return ""
+        cleaned = first + "/" + rest
+    elif "@" in cleaned:
+        head, tail = cleaned.rsplit("@", 1)
+        tail_no_qf = tail.split("?", 1)[0].split("#", 1)[0]
+        is_digest = bool(IMAGE_DIGEST_RE.fullmatch("@" + tail_no_qf))
+        if is_digest and "?" not in head and "#" not in head:
+            if "@" in head:
+                head = head.rsplit("@", 1)[1]
+            cleaned = head
+        elif is_digest and "@" in head:
+            cleaned = head.rsplit("@", 1)[1]
+        else:
+            cleaned = tail
+    for sep in ("?", "#"):
+        if sep in cleaned:
+            cleaned = cleaned.split(sep, 1)[0]
+    cleaned = IMAGE_DIGEST_RE.sub("", cleaned)
+    cleaned = cleaned[:128]
+    if not cleaned or not IMAGE_RE.fullmatch(cleaned):
+        return ""
+    return cleaned
+
+
+def _image_repo_name(sanitized_image):
+    if not sanitized_image:
+        return ""
+    last = sanitized_image.rsplit("/", 1)[-1]
+    return last.split(":", 1)[0].lower()
+
+
+def _is_infra_container(cname, service, stack, sanitized_image):
+    repo = _image_repo_name(sanitized_image)
+    img_l = sanitized_image.lower()
+    cname_l = cname.lower()
+    svc_l = service.lower()
+    stack_l = stack.lower()
+    if repo in INFRA_IMAGE_NAMES:
+        return True
+    if any(img_l.startswith(p) or ("/" + p) in img_l for p in INFRA_IMAGE_PREFIXES):
+        return True
+    if svc_l in INFRA_IMAGE_NAMES or cname_l in INFRA_IMAGE_NAMES:
+        return True
+    if cname_l.startswith(INFRA_PREFIXES) or svc_l.startswith(INFRA_PREFIXES):
+        return True
+    if stack_l in INFRA_STACK_NAMES and (not repo or repo in INFRA_IMAGE_NAMES or repo in DB_HELPER_IMAGE_NAMES):
+        return True
+    return False
+
+
 def _sanitize_server_backups(raw):
     """Strict allowlist for care_status.backup_inventory.server_backups."""
     if not isinstance(raw, dict):
@@ -787,17 +1028,27 @@ def _fleet_failure_class(stderr_bytes):
     return "unreachable"
 
 
-def query_fleet_reader(argv, deadline=None, max_bytes=FLEET_MAX_BYTES, stop_event=None):
+def query_fleet_reader(argv, deadline=None, max_bytes=FLEET_MAX_BYTES, stop_event=None, optional_grace=None):
     """Run one bounded read-only MCP fan-out against a reader command under a shared
     overall deadline. Never returns raw SSH stderr, hostnames, IPs, keys, or secrets."""
     if not argv:
         return None, "invalid"
     if deadline is None:
         deadline = time.monotonic() + FLEET_OVERALL_TIMEOUT
+    if optional_grace is None:
+        optional_grace = FLEET_OPTIONAL_GRACE
     if (stop_event is not None and stop_event.is_set()) or deadline - time.monotonic() <= 0:
         return None, "timeout"
-    stdout_buf = bytearray()
+    id_to_tool = {idx: name for idx, name in enumerate(FLEET_TOOLS, start=2)}
+    core_ids = frozenset(idx for idx, name in id_to_tool.items() if name in FLEET_CORE_TOOLS)
+    all_ids = frozenset(id_to_tool)
+    replies = {}
+    seen_ids = set()
+    line_buf = bytearray()
     stderr_buf = bytearray()
+    total_stdout_bytes = 0
+    core_complete = False
+    effective_deadline = deadline
     proc = None
     try:
         proc = subprocess.Popen(
@@ -809,6 +1060,33 @@ def query_fleet_reader(argv, deadline=None, max_bytes=FLEET_MAX_BYTES, stop_even
         )
     except OSError:
         return None, "unreachable"
+
+    def consume_line(raw_line):
+        nonlocal core_complete, effective_deadline
+        message = parse(raw_line)
+        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+            return
+        ident = message.get("id")
+        if type(ident) is int and ident in id_to_tool and ident not in seen_ids:
+            seen_ids.add(ident)
+            result = message.get("result")
+            if isinstance(result, dict) and result.get("isError", False) is False:
+                structured = result.get("structuredContent")
+                if isinstance(structured, dict):
+                    replies[id_to_tool[ident]] = structured
+            if not core_complete and core_ids <= seen_ids:
+                core_complete = True
+                effective_deadline = min(deadline, time.monotonic() + max(0.0, optional_grace))
+
+    def drain_lines():
+        while True:
+            nl = line_buf.find(b"\n")
+            if nl == -1:
+                break
+            raw_line = bytes(line_buf[:nl])
+            del line_buf[:nl + 1]
+            consume_line(raw_line)
+
     try:
         try:
             os.write(proc.stdin.fileno(), FLEET_REQUESTS)
@@ -820,14 +1098,17 @@ def query_fleet_reader(argv, deadline=None, max_bytes=FLEET_MAX_BYTES, stop_even
             pass
         timed_out = False
         oversized = False
+        aborted = False
         with selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ, "stdout")
             selector.register(proc.stderr, selectors.EVENT_READ, "stderr")
             while selector.get_map():
                 if stop_event is not None and stop_event.is_set():
-                    timed_out = True
+                    aborted = True
                     break
-                remaining = deadline - time.monotonic()
+                if all_ids <= seen_ids and replies:
+                    break
+                remaining = effective_deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out = True
                     break
@@ -843,18 +1124,39 @@ def query_fleet_reader(argv, deadline=None, max_bytes=FLEET_MAX_BYTES, stop_even
                         selector.unregister(key.fileobj)
                         continue
                     if key.data == "stdout":
-                        if len(stdout_buf) + len(chunk) > max_bytes:
+                        if total_stdout_bytes + len(chunk) > max_bytes:
+                            allowed = max(0, max_bytes - total_stdout_bytes)
+                            if allowed:
+                                piece = chunk[:allowed]
+                                total_stdout_bytes += len(piece)
+                                line_buf.extend(piece)
+                                if b"\n" in piece:
+                                    drain_lines()
                             oversized = True
                             break
-                        stdout_buf.extend(chunk)
+                        total_stdout_bytes += len(chunk)
+                        line_buf.extend(chunk)
+                        if b"\n" in chunk:
+                            drain_lines()
                     elif len(stderr_buf) < 4096:
                         stderr_buf.extend(chunk[:4096 - len(stderr_buf)])
-                if oversized:
+                if oversized or (all_ids <= seen_ids and replies):
                     break
+        if not oversized and not aborted and line_buf:
+            consume_line(bytes(line_buf))
+            line_buf.clear()
+        if aborted:
+            return None, "timeout"
         if timed_out:
+            if core_complete and replies:
+                return replies, None
             return None, "timeout"
         if oversized:
+            if core_complete and replies:
+                return replies, None
             return None, "invalid"
+        if replies:
+            return replies, None
         remaining = max(0.0, deadline - time.monotonic())
         try:
             code = proc.wait(timeout=remaining)
@@ -869,24 +1171,9 @@ def query_fleet_reader(argv, deadline=None, max_bytes=FLEET_MAX_BYTES, stop_even
                 except (OSError, ValueError):
                     pass
 
-    id_to_tool = {2: "inventory_freshness", 3: "server_overview", 4: "container_list", 5: "care_status"}
-    replies = {}
-    for raw_line in bytes(stdout_buf).splitlines():
-        message = parse(raw_line)
-        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-            continue
-        ident = message.get("id")
-        if type(ident) is int and ident in id_to_tool and ident not in replies:
-            result = message.get("result")
-            if isinstance(result, dict) and result.get("isError", False) is False:
-                structured = result.get("structuredContent")
-                if isinstance(structured, dict):
-                    replies[id_to_tool[ident]] = structured
-    if not replies:
-        if code != 0 or stderr_buf:
-            return None, _fleet_failure_class(bytes(stderr_buf))
-        return None, "unreachable"
-    return replies, None
+    if code != 0 or stderr_buf:
+        return None, _fleet_failure_class(bytes(stderr_buf))
+    return None, "unreachable"
 
 
 def _extract_package_counts(overview):
@@ -1005,6 +1292,199 @@ def _extract_wordpress_and_services(overview, container_data):
     return wordpress_stacks, stack_services
 
 
+def _extract_dokploy_apps(dokploy_data):
+    """Extract strictly allowlisted Dokploy applications and compose services (max 64) plus omitted count."""
+    if not isinstance(dokploy_data, dict):
+        return [], 0
+    if dokploy_data.get("availability") == "not_observed":
+        return [], 0
+    view = dokploy_data.get("dokploy_view")
+    if isinstance(view, dict):
+        state = view.get("state")
+        if type(state) is str and state != "observed":
+            return [], 0
+    dokploy = dokploy_data.get("dokploy")
+    if not isinstance(dokploy, dict):
+        return [], 0
+    if dokploy.get("key_present") is False or dokploy.get("reachable") is False:
+        return [], 0
+    projects = dokploy.get("projects")
+    if not isinstance(projects, list):
+        return [], 0
+
+    apps = []
+    omitted = 0
+
+    def add_items(project_name, env_name, items, kind):
+        nonlocal omitted
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = (
+                _clean_text(item.get("untrusted_name"), 128)
+                or _clean_text(item.get("name"), 128)
+                or _clean_text(item.get("untrusted_app_name"), 128)
+                or _clean_text(item.get("app_name"), 128)
+            )
+            if not name:
+                continue
+            if len(apps) >= FLEET_MAX_DOKPLOY_APPS:
+                omitted += 1
+                continue
+            item_env = (
+                _clean_text(item.get("untrusted_environment"), 64)
+                or _clean_text(item.get("environment"), 64)
+                or env_name
+                or ""
+            )
+            raw_domains = item.get("untrusted_domains")
+            if not isinstance(raw_domains, list):
+                raw_domains = item.get("domains")
+            domains = []
+            seen_domains = set()
+            if isinstance(raw_domains, list):
+                for raw_dom in raw_domains:
+                    if len(domains) >= FLEET_MAX_DOKPLOY_DOMAINS:
+                        break
+                    dom = _sanitize_domain(raw_dom)
+                    if dom and dom not in seen_domains:
+                        seen_domains.add(dom)
+                        domains.append(dom)
+            status = _sanitize_status(
+                item.get("untrusted_status") if "untrusted_status" in item else item.get("status")
+            )
+            apps.append({
+                "untrusted_project": project_name,
+                "untrusted_environment": item_env,
+                "untrusted_name": name,
+                "kind": kind,
+                "untrusted_domains": domains,
+                "status": status,
+            })
+
+    for proj in projects:
+        if not isinstance(proj, dict):
+            continue
+        proj_name = (
+            _clean_text(proj.get("untrusted_name"), 128)
+            or _clean_text(proj.get("name"), 128)
+            or ""
+        )
+        proj_env = (
+            _clean_text(proj.get("untrusted_environment"), 64)
+            or _clean_text(proj.get("environment"), 64)
+            or ""
+        )
+        add_items(proj_name, proj_env, proj.get("applications"), "application")
+        add_items(proj_name, proj_env, proj.get("compose"), "compose")
+        environments = proj.get("environments")
+        if isinstance(environments, list):
+            for env_obj in environments:
+                if not isinstance(env_obj, dict):
+                    continue
+                env_name = (
+                    _clean_text(env_obj.get("untrusted_name"), 64)
+                    or _clean_text(env_obj.get("name"), 64)
+                    or proj_env
+                )
+                add_items(proj_name, env_name, env_obj.get("applications"), "application")
+                add_items(proj_name, env_name, env_obj.get("compose"), "compose")
+    return apps, omitted
+
+
+def _extract_non_wp_apps(container_data, wordpress_stacks):
+    """Extract strictly allowlisted non-WordPress, non-core-infra app stacks from container_list (max 32) plus omitted count."""
+    containers = container_data.get("containers") if isinstance(container_data, dict) else None
+    if not isinstance(containers, list):
+        return [], 0
+
+    wp_names = set()
+    for wp in wordpress_stacks or ():
+        if not isinstance(wp, dict):
+            continue
+        for key in ("untrusted_name", "untrusted_service", "untrusted_domain"):
+            val = _clean_text(wp.get(key), 128)
+            if val:
+                wp_names.add(val.lower())
+
+    parsed = []
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        cname = _clean_text(container.get("untrusted_name"), 128) or ""
+        raw_image = _safe_str(container.get("untrusted_image"), 256) or ""
+        image = _sanitize_image(raw_image)
+        state = _safe_str(container.get("untrusted_state"), 32) or "unknown"
+        labels = container.get("labels") if isinstance(container.get("labels"), dict) else {}
+        service = (
+            _clean_text(labels.get("untrusted_swarm_service"), 128)
+            or _clean_text(labels.get("untrusted_compose_service"), 128)
+            or cname
+        )
+        stack = (
+            _clean_text(labels.get("untrusted_swarm_stack"), 128)
+            or _clean_text(labels.get("untrusted_compose_project"), 128)
+            or ""
+        )
+        haystack = " ".join((cname, raw_image, service, stack)).lower()
+        is_wp = bool(WORDPRESS_PATTERN.search(haystack))
+        if is_wp:
+            if stack:
+                wp_names.add(stack.lower())
+            elif service:
+                wp_names.add(service.lower())
+            elif cname:
+                wp_names.add(cname.lower())
+        parsed.append((cname, image, state, service, stack, is_wp))
+
+    groups = {}
+    for cname, image, state, service, stack, is_wp in parsed:
+        if is_wp:
+            continue
+        if stack and stack.lower() in wp_names:
+            continue
+        if not stack and (service.lower() in wp_names or cname.lower() in wp_names):
+            continue
+        group_key = stack or service or cname
+        if not group_key:
+            continue
+        grp = groups.get(group_key)
+        if grp is None:
+            grp = {"running": 0, "total": 0, "has_app": False, "app_image": "", "fallback_image": ""}
+            groups[group_key] = grp
+        grp["total"] += 1
+        if state == "running":
+            grp["running"] += 1
+        is_infra = _is_infra_container(cname, service, stack, image)
+        is_db = _image_repo_name(image) in DB_HELPER_IMAGE_NAMES
+        if not is_infra and not is_db:
+            grp["has_app"] = True
+            if image and not grp["app_image"]:
+                grp["app_image"] = image
+        if image and not grp["fallback_image"]:
+            grp["fallback_image"] = image
+
+    result = []
+    omitted = 0
+    for stack_key in sorted(groups):
+        grp = groups[stack_key]
+        if not grp["has_app"]:
+            continue
+        if len(result) >= FLEET_MAX_NON_WP_APPS:
+            omitted += 1
+            continue
+        result.append({
+            "untrusted_stack": stack_key,
+            "running": grp["running"],
+            "total": grp["total"],
+            "untrusted_image": grp["app_image"] or grp["fallback_image"],
+            "source": "container-observed",
+        })
+    return result, omitted
+
+
 def _extract_backups(care_data):
     if not isinstance(care_data, dict):
         return None, None
@@ -1037,6 +1517,8 @@ def summarize_connection(meta, replies, failure):
         "care_availability": None,
         "wordpress_stacks": [],
         "stack_services": [],
+        "dokploy_apps": [],
+        "non_wp_apps": [],
         "server_backups": None,
         "site_backups": None,
     }
@@ -1047,6 +1529,7 @@ def summarize_connection(meta, replies, failure):
     overview = replies.get("server_overview")
     container_data = replies.get("container_list")
     care_data = replies.get("care_status")
+    dokploy_data = replies.get("dokploy_projects")
 
     if isinstance(freshness, dict):
         entry["observed_at"] = _safe_str(freshness.get("observed_at"), 64)
@@ -1080,16 +1563,24 @@ def summarize_connection(meta, replies, failure):
     wp_stacks, stack_services = _extract_wordpress_and_services(overview, container_data)
     entry["wordpress_stacks"] = wp_stacks
     entry["stack_services"] = stack_services
+    dokploy_apps, dokploy_omitted = _extract_dokploy_apps(dokploy_data)
+    non_wp_apps, non_wp_omitted = _extract_non_wp_apps(container_data, wp_stacks)
+    entry["dokploy_apps"] = dokploy_apps
+    entry["non_wp_apps"] = non_wp_apps
+    if dokploy_omitted > 0:
+        entry["dokploy_apps_omitted"] = dokploy_omitted
+    if non_wp_omitted > 0:
+        entry["non_wp_apps_omitted"] = non_wp_omitted
 
-    all_four = all(isinstance(replies.get(name), dict) for name in FLEET_TOOLS)
+    core_ok = all(isinstance(replies.get(name), dict) for name in FLEET_CORE_TOOLS)
     any_failures = any(
         isinstance(replies.get(name), dict)
         and (bool(replies[name].get("failures")) or bool(replies[name].get("failures_omitted")))
-        for name in FLEET_TOOLS
+        for name in FLEET_CORE_TOOLS
     )
     stale = isinstance(freshness, dict) and freshness.get("stale") is True
     clock_ok = isinstance(freshness, dict) and freshness.get("reader_clock_status") == "ok"
-    entry["status"] = "live" if (all_four and not any_failures and not stale and clock_ok) else "partial"
+    entry["status"] = "live" if (core_ok and not any_failures and not stale and clock_ok) else "partial"
     return entry
 
 
@@ -1158,12 +1649,24 @@ def fleet_overview_result(params, pin=None, stop_event=None):
     if pin.changed():
         return {"result": changed_result()}
 
+    remaining_dokploy = FLEET_MAX_TOTAL_DOKPLOY_APPS
+    for conn in connections:
+        apps = conn.get("dokploy_apps")
+        if isinstance(apps, list):
+            if len(apps) > remaining_dokploy:
+                dropped = len(apps) - remaining_dokploy
+                conn["dokploy_apps"] = apps[:remaining_dokploy]
+                conn["dokploy_apps_omitted"] = conn.get("dokploy_apps_omitted", 0) + dropped
+            remaining_dokploy = max(0, remaining_dokploy - len(conn["dokploy_apps"]))
+
     totals = {
         "servers_connected": sum(1 for c in connections if c["status"] in ("live", "partial")),
         "servers_total": len(connections),
         "containers_running": sum(c["running_containers"] for c in connections if type(c["running_containers"]) is int),
         "containers_total": sum(c["containers_count"] for c in connections if type(c["containers_count"]) is int),
         "wordpress_sites": sum(len(c["wordpress_stacks"]) for c in connections),
+        "dokploy_apps": sum(len(c["dokploy_apps"]) for c in connections),
+        "non_wp_apps": sum(len(c["non_wp_apps"]) for c in connections),
         "pending_updates": sum(c["pending_updates"] for c in connections if type(c["pending_updates"]) is int),
         "security_updates": sum(c["security_updates"] for c in connections if type(c["security_updates"]) is int),
     }
@@ -1174,6 +1677,12 @@ def fleet_overview_result(params, pin=None, stop_event=None):
         "omitted_connections": omitted_connections,
         "totals": totals,
     }
+    dokploy_apps_omitted = sum(c.get("dokploy_apps_omitted", 0) for c in connections)
+    non_wp_apps_omitted = sum(c.get("non_wp_apps_omitted", 0) for c in connections)
+    if dokploy_apps_omitted > 0:
+        payload["dokploy_apps_omitted"] = dokploy_apps_omitted
+    if non_wp_apps_omitted > 0:
+        payload["non_wp_apps_omitted"] = non_wp_apps_omitted
     if omitted_connections > 0:
         payload["omitted_notice"] = (
             f"{omitted_connections} configured profile(s) were omitted by the "

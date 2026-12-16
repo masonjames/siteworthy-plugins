@@ -1,6 +1,6 @@
 {
   "name": "siteworthy-console",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "description": "The Siteworthy care console in Claude Code: /siteworthy toggles a read-only pane of care expectations, the selected operation and snapshot freshness, drawn from the siteworthy plugin's server. Requires local mods and the connected siteworthy plugin.",
   "author": {
     "name": "Mason James"

@@ -12,7 +12,7 @@ import {
 // such as Claude Code hands on, so no tab reads it.
 export const READS = ['inventory_freshness', 'server_overview', 'care_status', 'selected_operation'] as const;
 // Every read some tab makes: the Overview's, and those only the other tabs need.
-export const ALL_READS = [...READS, 'container_list'] as const;
+export const ALL_READS = [...READS, 'container_list', 'dokploy_projects'] as const;
 export type ReadName = typeof ALL_READS[number];
 
 // What the caller knows about one read. `data` and `last` are whatever the server returned,
@@ -191,6 +191,7 @@ const ITEM_ASK: Record<string, { label: string; question: (item: string) => stri
   exposure: { label: 'How to fix', question: item => `What does ${item} say, how serious is it, and what fixes it?` },
   'care-nights': { label: 'What went wrong', question: item => `What went wrong in ${item}, and does it need a person?` },
   'recent-receipts': { label: 'What happened', question: item => `What happened in ${item}, and does anything need to be done now?` },
+  'dokploy-apps': { label: 'Plan app care', question: item => `What is the status of ${item}, and what read-only care, backup, and restore checks should cover it? Make no changes.` },
 };
 export function rowAsk(card: Card, row: CardRow): { label: string; question: string } | undefined {
   if ((row.tone !== 'attention' && row.tone !== 'failed') || !card.actions.some(a => a.kind === 'ask')) return undefined;
@@ -320,6 +321,17 @@ export type ContainerRecord = {
   labels?: unknown;
 };
 export type Containers = Envelope & { containers: ContainerRecord[]; evidence_scope?: { complete?: boolean }; container_health?: unknown };
+export type DokployProjects = Envelope & {
+  availability?: string;
+  evidence_scope?: { complete?: boolean };
+  dokploy_view?: { state?: string; count?: number | null };
+  dokploy?: {
+    reachable?: boolean;
+    key_present?: boolean;
+    untrusted_version?: string;
+    projects?: unknown[] | null;
+  };
+};
 const containerHealthShape = (h: unknown): h is ContainerHealth => object(h) && bool(h.recorded) && (h.recorded === false ? text(h.reason)
   : bool(h.containers_known) && Array.isArray(h.in_trouble) && h.in_trouble.every(c => object(c) && text(c.untrusted_name) && text(c.trouble) && count(c.restart_count))
     && optional(h.omitted, count) && optional(h.not_inspected, count));
@@ -332,7 +344,7 @@ export function containerHealthOf(v: Containers): Section<ContainerHealth> {
 // ---- one read, checked ----
 export type Payloads = {
   inventory_freshness: Freshness; server_overview: ServerOverview; care_status: Care; selected_operation: Operation;
-  container_list: Containers;
+  container_list: Containers; dokploy_projects: DokployProjects;
 };
 export type Checked<T> =
   | { state: 'loading' }
@@ -447,6 +459,10 @@ export const SHAPES: { [K in ReadName]: Shape } = {
     && SELECTIONS.every(([key]) => v[key] === null || (object(v[key]) && selectionShape(key, v[key] as Record<string, unknown>))),
   container_list: v => Array.isArray(v.containers) && v.containers.every(c => object(c) && text(c.untrusted_name) && text(c.untrusted_state))
     && optional(v.evidence_scope, e => object(e) && optional(e.complete, bool)),
+  dokploy_projects: v => (v.availability === 'not_observed' && v.dokploy === undefined)
+    || (object(v.dokploy) && optional(v.dokploy.reachable, bool) && optional(v.dokploy.key_present, bool)
+      && (v.dokploy.projects === undefined || v.dokploy.projects === null || Array.isArray(v.dokploy.projects))
+      && optional(v.dokploy_view, d => object(d) && text(d.state))),
 };
 function accept<K extends ReadName>(name: K, data: unknown, stricter?: Shape): Payloads[K] | undefined {
   if (!isEnvelope(data)) return undefined;
@@ -508,7 +524,7 @@ export const snapshotAge = (f: Freshness) => `Snapshot ${humanAge(f.age_seconds)
 type Standing = { state: Exclude<CardState, 'empty' | 'unbuilt'>; note: string; asOf: string };
 export const READ_TITLE: Record<ReadName, string> = {
   inventory_freshness: 'snapshot freshness', server_overview: 'server overview', care_status: 'care status', selected_operation: 'selected operation',
-  container_list: 'container list',
+  container_list: 'container list', dokploy_projects: 'Dokploy projects',
 };
 
 // A host read carries the snapshot's failures on every tool, even when a tool reports
@@ -568,6 +584,7 @@ export function pairedServiceImageRefusal(f: Freshness, v: Envelope, name: ReadN
     && data.recent_window === null && SELECTIONS.every(([key]) => data[key] === null)
     && hasOnly(v, [...BASE_FIELDS, 'care_declared', 'receipt_log', 'receipt_entries', 'recent_window', ...SELECTIONS.map(([key]) => key)]);
   if (name === 'container_list') return hasOnly(v, [...BASE_FIELDS, 'containers', 'container_health']);
+  if (name === 'dokploy_projects') return hasOnly(v, [...BASE_FIELDS, 'availability', 'dokploy', 'dokploy_view']);
   return name === 'inventory_freshness' && v === f;
 }
 
@@ -719,6 +736,11 @@ export const row = (label: string, value: string, tone: Tone = 'neutral'): CardR
 export const proof = (label: string, value: string): CardRow => ({ label, value, tone: 'neutral', proof: true });
 // What no page shows, in one sentence (Page.limits). The snapshot's age is in the header's scope line.
 export const LIMITS = "This page shows the server's saved record, as old as the snapshot above, not its state right now. Nothing here approves or changes anything.";
+// Guided read-only Care Plan Proposal prompt when care_status reports not_configured.
+export const CARE_PLAN_SETUP_ASK = {
+  label: 'Set up a Care Plan',
+  question: 'This server does not have a Siteworthy care plan declared yet (separate from whether backups exist or whether an error occurred). Guide me through a read-only Care Plan Proposal covering which sites or apps to protect, backup freshness targets, and verified restore-check cadence. Make no changes.',
+};
 
 // ---- the card shell: the standing decides what a card may claim ----
 // `unknown`: the reads answered, but what this card shows is not in them (a section the reader
@@ -1043,6 +1065,8 @@ const DB_RE = /(?:^|\/)(mysql|mariadb|percona|postgres|postgresql)(?:[:@]|$)|(?:
 const REDIS_RE = /(?:^|\/)(redis|valkey|keydb)(?:[:@]|$)|(?:^|[-_.])(redis|valkey|cache)(?:[-_.]|$)/i;
 const WAF_RE = /waf|coraza|modsecurity|owasp|crs/i;
 const INFRA_RE = /^(monitoring|dokploy|caddy|traefik|grafana|prometheus|loki|alloy|cadvisor|node-exporter|promtail|shared-mysql|mysql|ntfy|cloudflared|portainer|watchtower|restic|registry|minio|versitygw|worker-\d+)$/i;
+const CORE_INFRA_STACK_RE = /^(monitoring|dokploy(?:[-_.].*)?|caddy(?:[-_.].*)?|traefik(?:[-_.].*)?|grafana(?:[-_.].*)?|prometheus(?:[-_.].*)?|loki(?:[-_.].*)?|alloy(?:[-_.].*)?|cadvisor(?:[-_.].*)?|node-exporter(?:[-_.].*)?|promtail(?:[-_.].*)?|alertmanager(?:[-_.].*)?|blackbox-exporter(?:[-_.].*)?|shared-(?:mysql|postgres|mariadb|redis|db)|mysql|postgres|postgresql|mariadb|redis|valkey|ntfy|cloudflared(?:[-_.].*)?|tailscale(?:[-_.].*)?|portainer(?:[-_.].*)?|watchtower(?:[-_.].*)?|restic(?:[-_.].*)?|registry(?:[-_.].*)?|minio(?:[-_.].*)?|versitygw(?:[-_.].*)?|siteworthy(?:[-_.].*)?|dockhand(?:[-_.].*)?|infra-agent(?:[-_.].*)?|restore-check|worker-\d+)$/i;
+const CORE_INFRA_IMAGE_RE = /(?:^|\/)(dokploy|traefik|caddy|grafana|prometheus|loki|alloy|cadvisor|node-exporter|promtail|alertmanager|cloudflared|watchtower|portainer|minio|versitygw|registry|siteworthy\/check)(?:[:@/]|$)/i;
 
 export function groupContainerStacks(records: readonly ContainerRecord[]): GroupedStack[] {
   const byStack = new Map<string, ObservedContainer[]>();
@@ -1145,6 +1169,15 @@ export function detectLiveSites(records: readonly ContainerRecord[]): GroupedSta
   return groupContainerStacks(records).filter(s => s.appKind === 'wordpress' || s.appKind === 'app');
 }
 
+export function detectNonWordPressAppStacks(records: readonly ContainerRecord[]): GroupedStack[] {
+  return groupContainerStacks(records).filter(s => {
+    if (s.isWordPress) return false;
+    if (CORE_INFRA_STACK_RE.test(s.stackKey) || /(?:^|[-_.])minio(?:[-_.]|$)/i.test(s.stackKey)) return false;
+    if (s.images.length > 0 && s.images.every(img => CORE_INFRA_IMAGE_RE.test(img))) return false;
+    return true;
+  });
+}
+
 export function statefulVolumes(records: readonly ContainerRecord[]): string[] {
   const seen = new Set<string>();
   for (const rec of records) {
@@ -1177,9 +1210,16 @@ const selectionRow = (key: string, v: Selection): CardRow => {
 function careCard(all: All): Unbadged {
   return card('care', 'Care', ['care_status'], all, () => {
     const c = value(all, 'care_status');
-    if (all.partial) return noEvidence('Not set up', '', 'No care checks are configured on this reader.',
-      'Plan care checks', 'What care checks should I discuss with the operator before setting up care?');
-    if (c.care_status.availability === 'not_configured') return { figure: 'None', caption: 'declared', rows: [], tone: 'neutral', empty: 'No care is declared for this server yet. Checks appear here once a care plan is declared.' };
+    if (all.partial && c.care_status.availability === 'not_configured') return noEvidence('Not set up', 'care plan not declared yet', 'No care plan is set up on this reader yet (this does not mean backups are missing or an error occurred).',
+      CARE_PLAN_SETUP_ASK.label, CARE_PLAN_SETUP_ASK.question);
+    if (c.care_status.availability === 'not_configured') return {
+      figure: 'Not set up',
+      caption: 'care plan not declared yet',
+      rows: [],
+      tone: 'neutral',
+      empty: 'No care is declared for this server yet. A care plan is not set up yet — this is not an error and does not mean backups are missing. Checks appear here once a care plan is declared.',
+      question: CARE_PLAN_SETUP_ASK,
+    };
     const w = careWord(c, '');
     const expectations = c.care_expectations?.expectations ?? [];
     const rows = expectations.slice(0, 9).map(e => row(`${plain(e.kind, 32)} within ${humanAge(e.within_seconds)}`, word(e.state), TONE[word(e.state)]));
@@ -1580,9 +1620,16 @@ const sourceName = (s: CareSource | undefined) => !s ? 'receipt log (no source r
 function planCard(all: All): Unbadged {
   return card('care-plan', 'What care means here', ['care_status'], all, () => {
     const c = value(all, 'care_status');
-    if (all.partial && NOT_DECLARED(c)) return noEvidence('Not set up', '', 'Ask your operator which site to protect and how often to test a restore.',
-      'Plan care checks', 'Which site, backup schedule and restore checks should I discuss with the operator before setting up care?');
-    if (NOT_DECLARED(c)) return { figure: 'None', caption: 'checks declared', rows: [], tone: 'neutral', empty: 'No care is declared for this server yet. Once care is declared on the server, its plan appears here: which checks run, and how fresh each must be.' };
+    if (all.partial && NOT_DECLARED(c)) return noEvidence('Not set up', 'care plan not declared yet', 'Care plan not set up yet (this does not mean backups are missing or an error occurred). Ask your operator which site to protect and how often to test a restore.',
+      CARE_PLAN_SETUP_ASK.label, CARE_PLAN_SETUP_ASK.question);
+    if (NOT_DECLARED(c)) return {
+      figure: 'Not set up',
+      caption: 'care plan not declared yet',
+      rows: [],
+      tone: 'neutral',
+      empty: 'No care is declared for this server yet. A care plan is not set up yet — this is not an error and does not mean backups are missing. Once care is declared on the server, its plan appears here: which checks run, and how fresh each must be.',
+      question: CARE_PLAN_SETUP_ASK,
+    };
     const summary = c.care_expectations;
     if (!summary) return { figure: num(c.care_status.expectations), caption: 'checks declared', rows: [row('Checks', 'Not returned by the server', 'attention')], tone: 'attention' };
     const rows: CardRow[] = summary.expectations.slice(0, 9).map(e => row(plain(e.kind, 32), `fresh within ${humanAge(e.within_seconds)}`));
@@ -2967,11 +3014,228 @@ function wpFleetCard(all: All): Unbadged {
   });
 }
 
-export const SITES_READS = ['inventory_freshness', 'server_overview', 'care_status', 'container_list'] as const;
+type DokployAppItem = {
+  project: string;
+  env: string;
+  name: string;
+  appName: string;
+  kind: 'application' | 'compose';
+  domains: string[];
+  status: string;
+};
+
+type DokployParsed = {
+  items: DokployAppItem[];
+  projectCount: number;
+  note: string;
+};
+
+const APP_CARE_ASK = {
+  label: 'Plan app care',
+  question: 'Review the Dokploy projects and non-WordPress apps shown here and outline a read-only care, backup, and restore-proof plan for each app. Make no changes.',
+};
+
+function dokployText(rec: Record<string, unknown>, keys: readonly string[], width = 48): string {
+  for (const key of keys) {
+    const v = rec[key];
+    if (typeof v === 'string') {
+      const cleaned = plain(v, width);
+      if (cleaned) return cleaned;
+    }
+  }
+  return '';
+}
+
+function dokployDomains(rec: Record<string, unknown>): string[] {
+  const raw = Array.isArray(rec.untrusted_domains) ? rec.untrusted_domains : Array.isArray(rec.domains) ? rec.domains : [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    const text = typeof entry === 'string'
+      ? plain(entry, 64)
+      : object(entry) ? dokployText(entry, ['untrusted_host', 'host', 'untrusted_domain', 'domain'], 64) : '';
+    const key = text.toLowerCase();
+    if (text && !seen.has(key)) {
+      seen.add(key);
+      out.push(text);
+    }
+  }
+  return out;
+}
+
+function parseDokployApps(all: All): DokployParsed {
+  const read = all.dokploy_projects;
+  if (read.state === 'loading') return { items: [], projectCount: 0, note: 'Dokploy projects still reading…' };
+  if (read.state === 'refused') return { items: [], projectCount: 0, note: 'Dokploy projects read is not allowed on this connection; showing container-observed apps.' };
+  if (read.state === 'unknown') return { items: [], projectCount: 0, note: 'Dokploy projects API read is unavailable on this reader; showing container-observed apps.' };
+  const staleNote = !read.current ? 'Showing earlier Dokploy projects snapshot; refresh did not complete.' : '';
+  const payload: DokployProjects = read.value;
+  if (payload.availability === 'not_observed') {
+    return { items: [], projectCount: 0, note: [staleNote, 'Selected-site snapshot does not carry host-wide Dokploy projects; showing container-observed apps.'].filter(Boolean).join(' ') };
+  }
+  const panel = payload.dokploy;
+  if (!panel || panel.key_present === false || payload.dokploy_view?.state === 'absent') {
+    return { items: [], projectCount: 0, note: [staleNote, 'No Dokploy key is configured on this host; showing container-observed non-WordPress apps.'].filter(Boolean).join(' ') };
+  }
+  if (panel.reachable === false || payload.dokploy_view?.state === 'failed') {
+    return { items: [], projectCount: 0, note: [staleNote, 'Dokploy panel was not reachable in this snapshot; showing container-observed apps.'].filter(Boolean).join(' ') };
+  }
+  const projects = Array.isArray(panel.projects) ? panel.projects : [];
+  const items: DokployAppItem[] = [];
+  const seen = new Set<string>();
+  const collectGroup = (project: string, env: string, list: unknown, kind: 'application' | 'compose') => {
+    if (!Array.isArray(list)) return;
+    for (const raw of list) {
+      if (!object(raw)) continue;
+      const svcEnv = dokployText(raw, ['untrusted_environment', 'environment', 'env'], 24) || env;
+      const name = dokployText(raw, ['untrusted_name', 'name'], 48);
+      const appName = dokployText(raw, ['untrusted_app_name', 'app_name'], 48);
+      const id = dokployText(raw, ['untrusted_id', 'id'], 48);
+      const display = name || appName || id || (kind === 'compose' ? 'Compose service' : 'Application');
+      const status = dokployText(raw, ['untrusted_status', 'status'], 24);
+      const domains = dokployDomains(raw);
+      const dedupeKey = `${project.toLowerCase()}|${svcEnv.toLowerCase()}|${kind}|${(appName || display).toLowerCase()}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      items.push({ project, env: svcEnv, name: display, appName, kind, domains, status });
+    }
+  };
+  let projectCount = 0;
+  for (const rawProj of projects) {
+    if (!object(rawProj)) continue;
+    projectCount++;
+    const projName = dokployText(rawProj, ['untrusted_name', 'name', 'untrusted_id', 'id'], 48) || `Project #${projectCount}`;
+    const projEnv = dokployText(rawProj, ['untrusted_environment', 'environment', 'env'], 24);
+    collectGroup(projName, projEnv, rawProj.applications, 'application');
+    collectGroup(projName, projEnv, rawProj.compose, 'compose');
+    if (Array.isArray(rawProj.environments)) {
+      for (const rawEnv of rawProj.environments) {
+        if (!object(rawEnv)) continue;
+        const envName = dokployText(rawEnv, ['untrusted_name', 'name'], 24) || projEnv;
+        collectGroup(projName, envName, rawEnv.applications, 'application');
+        collectGroup(projName, envName, rawEnv.compose, 'compose');
+      }
+    }
+  }
+  return { items, projectCount, note: staleNote };
+}
+
+function dokployAppsCard(all: All): Unbadged {
+  const built = card('dokploy-apps', 'Dokploy projects & apps', ['server_overview', 'container_list'], all, () => {
+    const o = value(all, 'server_overview');
+    const list = value(all, 'container_list');
+
+    // Never duplicate apps already rendered in the WordPress sites card.
+    const wpKeys = new Set<string>();
+    const wpParsed = wpFleetParse(o);
+    if (wpParsed.state === 'read') {
+      for (const s of wpParsed.sites) wpKeys.add(s.label.toLowerCase());
+    }
+    for (const s of detectWordPressStacks(list.containers)) {
+      wpKeys.add(s.stackKey.toLowerCase());
+      wpKeys.add(s.displayName.toLowerCase());
+    }
+
+    const dp = parseDokployApps(all);
+    const dokployItems = dp.items.filter(item => {
+      const keys = [item.appName, item.name, ...item.domains].map(k => k.toLowerCase()).filter(Boolean);
+      return !keys.some(k => wpKeys.has(k));
+    });
+    const dokployKeys = new Set<string>();
+    for (const item of dokployItems) {
+      if (item.appName) dokployKeys.add(item.appName.toLowerCase());
+      if (item.name) dokployKeys.add(item.name.toLowerCase());
+      for (const d of item.domains) dokployKeys.add(d.toLowerCase());
+    }
+
+    // Non-WordPress, non-core-infrastructure app stacks observed in container_list.
+    const containerApps = detectNonWordPressAppStacks(list.containers).filter(stack => {
+      const k1 = stack.stackKey.toLowerCase();
+      const k2 = stack.displayName.toLowerCase();
+      return !wpKeys.has(k1) && !wpKeys.has(k2) && !dokployKeys.has(k1) && !dokployKeys.has(k2);
+    });
+
+    const totalApps = dokployItems.length + containerApps.length;
+    if (totalApps === 0) {
+      if (all.partial) {
+        return noEvidence('No apps', 'detected on this host',
+          dp.note || 'No Dokploy projects or non-WordPress app stacks were observed on this host yet.',
+          APP_CARE_ASK.label,
+          'Which Dokploy projects or non-WordPress apps run on this host, and what read-only care and restore checks should cover them? Make no changes.');
+      }
+      return {
+        figure: '0',
+        caption: 'Dokploy & non-WordPress apps',
+        rows: [],
+        tone: 'neutral',
+        empty: dp.note || 'No Dokploy projects or non-WordPress app stacks were observed on this host. Applications and compose services appear here automatically when detected.',
+        question: APP_CARE_ASK,
+      };
+    }
+
+    const rows: CardRow[] = [];
+    const maxRows = 40;
+    let listed = 0;
+
+    for (const item of dokployItems) {
+      if (listed >= maxRows) break;
+      listed++;
+      const label = plain(item.env ? `${item.project} / ${item.env} · ${item.name}` : `${item.project} · ${item.name}`, 72) || item.name;
+      const shownDomains = item.domains.slice(0, 3);
+      const domainPart = shownDomains.length
+        ? shownDomains.join(', ') + (item.domains.length > 3 ? ` (+${item.domains.length - 3} more)` : '')
+        : '';
+      const valParts = [
+        item.appName && item.appName.toLowerCase() !== item.name.toLowerCase() ? item.appName : '',
+        item.kind,
+        domainPart,
+        item.status ? `[${item.status}]` : '',
+      ].filter(Boolean);
+      const tone: Tone = /error|fail|crash/i.test(item.status) ? 'attention' : 'neutral';
+      rows.push(row(label, valParts.join(' · ') || item.kind, tone));
+    }
+
+    for (const stack of containerApps) {
+      if (listed >= maxRows) break;
+      listed++;
+      const total = stack.containers.length;
+      const runPart = stack.exited || stack.other
+        ? `${stack.running}/${total} running${stack.exited ? ` · ${stack.exited} exited` : ''}${stack.other ? ` · ${stack.other} other` : ''}`
+        : `${stack.running}/${total} running`;
+      const imgPart = stack.images[0] ?? '';
+      const volPart = counted(stack.volumes.length, 'volume', 'volumes');
+      const tone: Tone = stack.running === 0 && total > 0 ? 'attention' : 'neutral';
+      rows.push(row(stack.displayName, [runPart, imgPart, volPart, 'container-observed'].filter(Boolean).join(' · '), tone));
+      if (stack.volumes.length) rows.push(proof(`${stack.displayName} volumes`, stack.volumes.slice(0, 6).join(', ')));
+    }
+
+    if (totalApps > listed) rows.push(row('More apps', String(totalApps - listed)));
+
+    const caption = dokployItems.length && containerApps.length
+      ? `${counted(dokployItems.length, 'Dokploy app', 'Dokploy apps')} · ${counted(containerApps.length, 'container-observed stack', 'container-observed stacks')}`
+      : dokployItems.length
+        ? `${dokployItems.length === 1 ? 'Dokploy app' : 'Dokploy apps'} across ${counted(dp.projectCount || 1, 'project', 'projects')}`
+        : `${containerApps.length === 1 ? 'non-WordPress app stack' : 'non-WordPress app stacks'} (container-observed)`;
+    const note = dp.note
+      ? `${dp.note} Plan app care is read-only and makes no changes.`
+      : 'Lists Dokploy applications, compose services, and container-observed non-WordPress stacks individually. Plan app care is read-only and makes no changes.';
+    return {
+      figure: String(totalApps),
+      caption,
+      rows,
+      tone: worstTone(rows.map(r => r.tone)),
+      note,
+      question: APP_CARE_ASK,
+    };
+  });
+  return { ...built, reads: ['server_overview', 'container_list', 'dokploy_projects'] };
+}
+
+export const SITES_READS = ['inventory_freshness', 'server_overview', 'care_status', 'container_list', 'dokploy_projects'] as const;
 
 export function sitesPage(reads: Reads, zone = UTC): Page {
   const all = checkAll(reads, {}, zone);
-  const unbadged = [wpFleetCard(all), sitesListCard(all), sitesProtectionCard(all)];
+  const unbadged = [wpFleetCard(all), dokployAppsCard(all), sitesListCard(all), sitesProtectionCard(all)];
   const cards: Card[] = unbadged.map(c => ({ ...c, badge: badge(c.state, c.tone) }));
   const olderSites = all.server_overview.state === 'read' && !('sites' in all.server_overview.value);
   const headline = headlineFor(headlineCards(cards, 'declared-sites', olderSites), all, () => {
@@ -3161,16 +3425,17 @@ function recoveryWindowCard(all: All): Unbadged {
   return card('recovery-window', 'Backup & recovery cadence', ['care_status'], all, () => {
     const c: Care = value(all, 'care_status');
     if (all.partial && c.care_status.availability === 'not_configured') {
-      return noEvidence('Not set up', '', 'No backup or recovery cadence is declared yet.',
-        'Plan cadence', 'What backup and restore test cadence should we set for this server?');
+      return noEvidence('Not set up', 'care plan not declared yet', 'Care plan not set up yet (this does not mean backups are missing or an error occurred). No backup or recovery cadence is declared yet.',
+        CARE_PLAN_SETUP_ASK.label, CARE_PLAN_SETUP_ASK.question);
     }
     if (c.care_status.availability === 'not_configured') {
       return {
-        figure: 'None',
-        caption: 'declared',
+        figure: 'Not set up',
+        caption: 'care plan not declared yet',
         rows: [],
         tone: 'neutral',
-        empty: 'No care plan is declared on this server yet. Backup and restore freshness windows appear here once care is declared.',
+        empty: 'No care plan is declared on this server yet. A care plan is not set up yet — this is not an error and does not mean backups are missing. Backup and restore freshness windows appear here once care is declared.',
+        question: CARE_PLAN_SETUP_ASK,
       };
     }
     const expectations = c.care_expectations?.expectations ?? [];
