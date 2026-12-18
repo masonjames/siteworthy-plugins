@@ -1,6 +1,6 @@
 {
   "name": "siteworthy",
-  "version": "0.25.0",
+  "version": "0.26.0",
   "description": "Ask Figaro to check a public website for free. See security, speed, accessibility and SEO findings. Invited teams can also read saved hosting inventory and review backup and restore evidence.",
   "author": { "name": "Mason James" },
   "hooks": "./claude/hooks.json",

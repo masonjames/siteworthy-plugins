@@ -182,7 +182,8 @@ const NAMED = new Set([
   'snapshot freshness', 'server overview', 'care status', 'selected operation', 'container list',
   'maintenance plan', 'maintenance case', 'supplied signed recovery', 'package transactions',
   'coverage report', 'plugin update', 'approval review',
-  'WordPress fleet', '72h cooldown & ring', 'OS updates', 'Recent rollouts', 'Server restore proof', 'Backup feed',
+  'WordPress fleet', '72h cooldown & ring', 'Rolling ring pipeline', 'Declared update policy', 'OS updates', 'Recent rollouts', 'Server restore proof', 'Backup feed',
+  'Headline', 'More causal chains', 'More coverage gaps', 'Cost availability', 'Freshness',
 ]);
 // What a row named only by its place asks, by its card: the question a person most likely has about
 // one entry in that card's list.
@@ -192,6 +193,7 @@ const ITEM_ASK: Record<string, { label: string; question: (item: string) => stri
   'care-nights': { label: 'What went wrong', question: item => `What went wrong in ${item}, and does it need a person?` },
   'recent-receipts': { label: 'What happened', question: item => `What happened in ${item}, and does anything need to be done now?` },
   'dokploy-apps': { label: 'Plan app care', question: item => `What is the status of ${item}, and what read-only care, backup, and restore checks should cover it? Make no changes.` },
+  'sre-diagnosis': { label: 'Check diagnosis', question: item => `Explain ${item} in the causal SRE diagnosis, what root cause to verify first, and what read-only check comes next. Make no changes.` },
 };
 export function rowAsk(card: Card, row: CardRow): { label: string; question: string } | undefined {
   if ((row.tone !== 'attention' && row.tone !== 'failed') || !card.actions.some(a => a.kind === 'ask')) return undefined;
@@ -1592,18 +1594,226 @@ function needsCard(all: All): Unbadged {
   return made;
 }
 
-// "Nothing needs you" is said only when every card that feeds the headline is live or empty.
+// Causal SRE diagnosis (server_overview.sre_diagnosis): fail-closed parser. Absent on older
+// readers (card is omitted cleanly); invalid/unexpected shape renders a notKnown card.
+type SreStatus = 'holding' | 'needs-you' | 'failing' | 'not-known';
+type SreIncident = {
+  id: string;
+  severity: string;
+  confidence: string;
+  title: string;
+  summary: string;
+  actionKind: string;
+  nextStep: string;
+};
+type SreCoverageGap = { source: string; reason: string };
+type SreDiagnosisParsed =
+  | { state: 'absent' }
+  | { state: 'odd' }
+  | {
+    state: 'read';
+    status: SreStatus;
+    headline: string;
+    recoveryPosture: string;
+    incidents: SreIncident[];
+    incidentsOmitted: number;
+    coverageGaps: SreCoverageGap[];
+    coverageGapsOmitted: number;
+    notice: string;
+  };
+
+const SRE_STATUSES = ['holding', 'needs-you', 'failing', 'not-known'] as const;
+const SRE_DIAGNOSIS_ASK = {
+  label: 'Walk me through this diagnosis',
+  question: 'Explain the causal SRE diagnosis chains shown here, what root cause to check first, what coverage gaps remain, and what read-only verification step comes next. Make no changes.',
+};
+
+function sreConfidenceText(v: unknown): string | undefined {
+  if (typeof v === 'string') {
+    const cleaned = plain(v, 24);
+    if (!cleaned) return '';
+    return /conf|%/i.test(cleaned) ? cleaned : `${cleaned} confidence`;
+  }
+  if (finite(v) && (v as number) >= 0) {
+    const n = v as number;
+    if (n <= 1) return `${Math.round(n * 100)}% confidence`;
+    if (n <= 100) return `${Math.round(n)}% confidence`;
+  }
+  return undefined;
+}
+
+function sreDiagnosisParse(o: ServerOverview): SreDiagnosisParsed {
+  const raw: unknown = (o as { sre_diagnosis?: unknown }).sre_diagnosis;
+  if (raw === undefined || raw === null) return { state: 'absent' };
+  if (!object(raw)) return { state: 'odd' };
+  if (raw.version !== 'sre-diagnosis-v1') return { state: 'odd' };
+  if (typeof raw.overall_status !== 'string' || !(SRE_STATUSES as readonly string[]).includes(raw.overall_status)) return { state: 'odd' };
+  if (typeof raw.headline !== 'string') return { state: 'odd' };
+  if (raw.recovery_posture !== undefined && typeof raw.recovery_posture !== 'string') return { state: 'odd' };
+  if (raw.notice !== undefined && typeof raw.notice !== 'string') return { state: 'odd' };
+  if (raw.incidents !== undefined && !Array.isArray(raw.incidents)) return { state: 'odd' };
+  if (raw.incidents_omitted !== undefined && !count(raw.incidents_omitted)) return { state: 'odd' };
+  if (raw.coverage_gaps !== undefined && !Array.isArray(raw.coverage_gaps)) return { state: 'odd' };
+  if (raw.coverage_gaps_omitted !== undefined && !count(raw.coverage_gaps_omitted)) return { state: 'odd' };
+
+  const incidents: SreIncident[] = [];
+  for (const item of raw.incidents ?? []) {
+    if (!object(item)) return { state: 'odd' };
+    if (typeof item.id !== 'string' || typeof item.severity !== 'string' || typeof item.title !== 'string' || typeof item.untrusted_summary !== 'string') {
+      return { state: 'odd' };
+    }
+    if (item.action_kind !== undefined && typeof item.action_kind !== 'string') return { state: 'odd' };
+    if (item.next_step !== undefined && typeof item.next_step !== 'string') return { state: 'odd' };
+    const conf = sreConfidenceText(item.confidence);
+    if (conf === undefined) return { state: 'odd' };
+    incidents.push({
+      id: plain(item.id, 48),
+      severity: plain(item.severity, 20),
+      confidence: conf,
+      title: plain(item.title, 80),
+      summary: plain(item.untrusted_summary, 180),
+      actionKind: plain(item.action_kind, 32),
+      nextStep: plain(item.next_step, 140),
+    });
+  }
+
+  const coverageGaps: SreCoverageGap[] = [];
+  for (const gap of raw.coverage_gaps ?? []) {
+    if (!object(gap) || typeof gap.source !== 'string' || typeof gap.reason !== 'string') return { state: 'odd' };
+    coverageGaps.push({
+      source: plain(gap.source, 32) || 'unknown',
+      reason: plain(gap.reason, 160) || 'not observed',
+    });
+  }
+
+  return {
+    state: 'read',
+    status: raw.overall_status as SreStatus,
+    headline: plain(raw.headline, 200),
+    recoveryPosture: plain(raw.recovery_posture, 120),
+    incidents,
+    incidentsOmitted: count(raw.incidents_omitted) ? raw.incidents_omitted : 0,
+    coverageGaps,
+    coverageGapsOmitted: count(raw.coverage_gaps_omitted) ? raw.coverage_gaps_omitted : 0,
+    notice: plain(raw.notice, 240),
+  };
+}
+
+function hasSreDiagnosis(all: All): boolean {
+  if (all.server_overview.state !== 'read') return false;
+  const raw: unknown = (all.server_overview.value as { sre_diagnosis?: unknown }).sre_diagnosis;
+  return raw !== undefined && raw !== null;
+}
+
+function sreSeverityTone(severity: string): Tone {
+  if (/^(?:crit(?:ical)?|fail(?:ing|ed)?|fatal|error)$/i.test(severity)) return 'failed';
+  if (/^(?:high|med(?:ium)?|warn(?:ing)?|att(?:ention)?|needs-you)$/i.test(severity)) return 'attention';
+  return 'neutral';
+}
+
+function sreDiagnosisCard(all: All): Unbadged {
+  return card('sre-diagnosis', 'Causal diagnosis', ['server_overview'], all, () => {
+    const parsed = sreDiagnosisParse(value(all, 'server_overview'));
+    if (parsed.state !== 'read') {
+      return notKnown('The server sent its causal SRE diagnosis in a shape this console does not know.');
+    }
+
+    const statusTone: Tone = parsed.status === 'failing' ? 'failed'
+      : parsed.status === 'holding' ? 'ok'
+      : 'attention';
+    const statusWord = parsed.status === 'failing' ? 'failing'
+      : parsed.status === 'needs-you' ? 'needs you'
+      : parsed.status === 'holding' ? 'holding'
+      : 'not known';
+
+    const rows: CardRow[] = [];
+    if (parsed.headline) {
+      rows.push(row('Headline', parsed.headline, statusTone === 'ok' ? 'neutral' : statusTone));
+    }
+
+    const maxIncidents = 5;
+    for (const [idx, inc] of parsed.incidents.slice(0, maxIncidents).entries()) {
+      const meta = [inc.severity, inc.confidence].filter(Boolean).join(' · ');
+      const detail = [
+        inc.title,
+        meta ? `[${meta}]` : '',
+        inc.summary,
+        inc.nextStep ? `Next: ${inc.nextStep}` : '',
+      ].filter(Boolean).join(' · ');
+      const incTone = sreSeverityTone(inc.severity);
+      rows.push(row(`Chain #${idx + 1}`, detail || 'Causal incident recorded', incTone));
+      const proofParts = [inc.id, inc.actionKind].filter(Boolean).join(' · ');
+      if (proofParts) rows.push(proof(`Chain #${idx + 1} id`, proofParts));
+    }
+    const moreIncidents = parsed.incidentsOmitted + Math.max(0, parsed.incidents.length - maxIncidents);
+    if (moreIncidents > 0) {
+      rows.push(row('More causal chains', `${counted(moreIncidents, 'chain', 'chains')} omitted`, 'attention'));
+    }
+
+    const maxGaps = 5;
+    for (const [idx, gap] of parsed.coverageGaps.slice(0, maxGaps).entries()) {
+      rows.push(row(`Coverage gap #${idx + 1}`, `${gap.source}: ${gap.reason}`, 'attention'));
+    }
+    const moreGaps = parsed.coverageGapsOmitted + Math.max(0, parsed.coverageGaps.length - maxGaps);
+    if (moreGaps > 0) {
+      rows.push(row('More coverage gaps', `${counted(moreGaps, 'gap', 'gaps')} omitted`, 'attention'));
+    }
+
+    const totalChains = parsed.incidents.length + parsed.incidentsOmitted;
+    const figure = totalChains > 0
+      ? counted(totalChains, 'chain', 'chains')
+      : parsed.status === 'holding' ? 'Holding'
+      : parsed.status === 'failing' ? 'Failing'
+      : parsed.status === 'needs-you' ? 'Needs you'
+      : 'Not known';
+    const caption = totalChains > 0
+      ? [statusWord, parsed.recoveryPosture].filter(Boolean).join(' · ')
+      : parsed.status === 'holding'
+        ? (parsed.recoveryPosture ? `no causal incidents · ${parsed.recoveryPosture}` : 'no causal incidents observed')
+        : parsed.status === 'not-known'
+          ? (parsed.recoveryPosture ? `diagnosis incomplete · ${parsed.recoveryPosture}` : 'diagnosis incomplete')
+          : (parsed.recoveryPosture || 'causal diagnosis requires review');
+    const tone = worstTone([statusTone, ...rows.map(r => r.tone)]);
+    const note = parsed.notice || 'Read-only causal diagnosis derived from saved observations. Coverage gaps remain unknown, never healthy.';
+
+    return {
+      figure,
+      caption,
+      rows,
+      tone,
+      note,
+      question: SRE_DIAGNOSIS_ASK,
+    };
+  });
+}
+
+// "Nothing needs you" is said only when every card that feeds the headline is live or empty,
+// and any present causal diagnosis is not failing or asking for review.
 function headline(cards: Card[], all: All): Headline {
   const items = (cards.find(c => c.id === 'needs')?.rows ?? []).filter(r => r.tone !== 'neutral');
-  return headlineFor(cards, all, () => items.length
-    ? { tone: worstTone(items.map(r => r.tone)), text: `${items.length} ${items.length === 1 ? 'thing needs' : 'things need'} you` }
-    : { tone: 'ok', text: 'Nothing needs you' });
+  const diag = cards.find(c => c.id === 'sre-diagnosis');
+  const diagNeeds = diag && (diag.tone === 'failed' || diag.tone === 'attention') ? diag : undefined;
+  return headlineFor(cards, all, () => {
+    if (items.length) {
+      const tone = worstTone([...items.map(r => r.tone), ...(diagNeeds ? [diagNeeds.tone] : [])]);
+      return { tone, text: `${items.length} ${items.length === 1 ? 'thing needs' : 'things need'} you` };
+    }
+    if (diagNeeds) {
+      return {
+        tone: diagNeeds.tone,
+        text: diagNeeds.tone === 'failed' ? 'Causal diagnosis found a failure' : 'Causal diagnosis needs your review',
+      };
+    }
+    return { tone: 'ok', text: 'Nothing needs you' };
+  });
 }
 
 export function overviewPage(reads: Reads, zone = UTC): Page {
   const all = checkAll(reads, {}, zone);
   const cards: Card[] = [
-    needsCard(all), careCard(all), restoresCard(all), updatesCard(all), serverCard(all),
+    needsCard(all),
+    ...(hasSreDiagnosis(all) ? [sreDiagnosisCard(all)] : []),
+    careCard(all), restoresCard(all), updatesCard(all), serverCard(all),
     lastCareRunCard(all),
     receiptsCard(all),
   ].map(c => ({ ...c, badge: badge(c.state, c.tone) }));
@@ -1918,6 +2128,162 @@ function nightsCard(all: All): Unbadged {
   });
 }
 
+// Fleet care economics (care_status.care_cost or fallback server_overview.care_cost).
+// Operational transparency only, never billing. Unknown/null compute cost is never rendered as $0.
+type CareCostRenewal = { vendor: string; date: string; amountUsd?: number | undefined };
+type CareCostParsed =
+  | { state: 'odd' }
+  | { state: 'unavailable'; reason: string; notice: string }
+  | {
+    state: 'read';
+    month: string;
+    runCount?: number | undefined;
+    computeUsd?: number | undefined;
+    operatorMinutes?: number | undefined;
+    hasSubscriptions: boolean;
+    subscriptionsUsd?: number | undefined;
+    renewals: CareCostRenewal[];
+    stale: boolean;
+    notice: string;
+  };
+
+const CARE_COST_ASK = {
+  label: 'Review care economics',
+  question: 'Walk through the care economics shown here, separating compute cost, operator time, subscriptions, and upcoming renewals, and note any missing or stale figures. Make no changes.',
+};
+
+function costFiniteNonNeg(v: unknown): v is number {
+  return finite(v) && (v as number) >= 0;
+}
+
+function costFormatUsd(n: number): string {
+  return n > 0 && n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`;
+}
+
+function careCostSource(all: All): { raw: unknown; read: ReadName } | undefined {
+  if (all.care_status.state === 'read') {
+    const raw: unknown = (all.care_status.value as { care_cost?: unknown }).care_cost;
+    if (raw !== undefined && raw !== null) return { raw, read: 'care_status' };
+  }
+  if (all.server_overview.state === 'read') {
+    const raw: unknown = (all.server_overview.value as { care_cost?: unknown }).care_cost;
+    if (raw !== undefined && raw !== null) return { raw, read: 'server_overview' };
+  }
+  return undefined;
+}
+
+function parseCareCost(raw: unknown): CareCostParsed {
+  if (!object(raw) || typeof raw.available !== 'boolean') return { state: 'odd' };
+  if (raw.notice !== undefined && typeof raw.notice !== 'string') return { state: 'odd' };
+  const notice = plain(raw.notice, 240);
+  if (!raw.available) {
+    if (raw.reason !== undefined && typeof raw.reason !== 'string') return { state: 'odd' };
+    return { state: 'unavailable', reason: plain(raw.reason, 120), notice };
+  }
+  if (raw.month !== undefined && typeof raw.month !== 'string') return { state: 'odd' };
+  if (raw.stale !== undefined && typeof raw.stale !== 'boolean') return { state: 'odd' };
+  if (raw.run_count !== undefined && raw.run_count !== null && !count(raw.run_count)) return { state: 'odd' };
+  if (raw.compute_usd !== undefined && raw.compute_usd !== null && !costFiniteNonNeg(raw.compute_usd)) return { state: 'odd' };
+  if (raw.operator_minutes !== undefined && raw.operator_minutes !== null && !costFiniteNonNeg(raw.operator_minutes)) return { state: 'odd' };
+  const hasSubscriptions = raw.subscriptions_usd !== undefined || raw.monthly_subscriptions_usd !== undefined;
+  const subRaw = raw.subscriptions_usd !== undefined ? raw.subscriptions_usd : raw.monthly_subscriptions_usd;
+  if (subRaw !== undefined && subRaw !== null && !costFiniteNonNeg(subRaw)) return { state: 'odd' };
+  if (raw.upcoming_renewals !== undefined && raw.upcoming_renewals !== null && !Array.isArray(raw.upcoming_renewals)) return { state: 'odd' };
+
+  const renewals: CareCostRenewal[] = [];
+  for (const item of (raw.upcoming_renewals as unknown[] | undefined) ?? []) {
+    if (!object(item)) return { state: 'odd' };
+    const vendorRaw = item.vendor ?? item.untrusted_vendor;
+    const dateRaw = item.date ?? item.renews_at ?? item.renewal_date;
+    if (typeof vendorRaw !== 'string' || typeof dateRaw !== 'string') return { state: 'odd' };
+    const amtRaw = item.amount_usd !== undefined ? item.amount_usd : item.usd;
+    if (amtRaw !== undefined && amtRaw !== null && !costFiniteNonNeg(amtRaw)) return { state: 'odd' };
+    renewals.push({
+      vendor: plain(vendorRaw, 48) || 'Vendor',
+      date: plain(dateRaw, 32),
+      amountUsd: costFiniteNonNeg(amtRaw) ? amtRaw : undefined,
+    });
+  }
+
+  return {
+    state: 'read',
+    month: plain(raw.month, 32),
+    runCount: count(raw.run_count) ? raw.run_count : undefined,
+    computeUsd: costFiniteNonNeg(raw.compute_usd) ? raw.compute_usd : undefined,
+    operatorMinutes: costFiniteNonNeg(raw.operator_minutes) ? raw.operator_minutes : undefined,
+    hasSubscriptions,
+    subscriptionsUsd: costFiniteNonNeg(subRaw) ? subRaw : undefined,
+    renewals,
+    stale: raw.stale === true,
+    notice,
+  };
+}
+
+function careCostCard(all: All, src: { raw: unknown; read: ReadName }): Unbadged {
+  const parsed = parseCareCost(src.raw);
+  const built = card('care-cost', 'Care economics', [src.read], all, () => {
+    if (parsed.state === 'odd') {
+      return notKnown('The server sent care economics in a shape this console does not know.');
+    }
+    if (parsed.state === 'unavailable') {
+      const detail = [parsed.reason || 'Care economics unavailable', parsed.notice].filter(Boolean).join(' · ');
+      return {
+        figure: 'Unavailable',
+        caption: parsed.reason || 'care economics not available',
+        rows: [row('Cost availability', detail, 'attention')],
+        tone: 'attention',
+        note: parsed.notice || 'Operational care economics for transparency only — never billing or an invoice.',
+        question: CARE_COST_ASK,
+      };
+    }
+
+    const rows: CardRow[] = [];
+    if (parsed.month) rows.push(row('Month', parsed.month));
+    rows.push(row('Care runs', parsed.runCount !== undefined ? String(parsed.runCount) : 'Not known'));
+    rows.push(row('Compute (USD)', parsed.computeUsd !== undefined ? costFormatUsd(parsed.computeUsd) : 'Not known'));
+    rows.push(row('Operator time', parsed.operatorMinutes !== undefined
+      ? (Number.isInteger(parsed.operatorMinutes) ? `${parsed.operatorMinutes} min` : `${parsed.operatorMinutes.toFixed(1)} min`)
+      : 'Not known'));
+    if (parsed.hasSubscriptions) {
+      rows.push(row('Monthly subscriptions', parsed.subscriptionsUsd !== undefined ? costFormatUsd(parsed.subscriptionsUsd) : 'Not known'));
+    }
+    for (const r of parsed.renewals.slice(0, 6)) {
+      const val = [r.date, r.amountUsd !== undefined ? costFormatUsd(r.amountUsd) : 'amount not recorded'].filter(Boolean).join(' · ');
+      rows.push(row(`Renewal: ${r.vendor}`, val || 'Upcoming renewal'));
+    }
+    if (parsed.renewals.length > 6) rows.push(row('More renewals', String(parsed.renewals.length - 6)));
+    if (parsed.stale) rows.push(row('Freshness', 'Stale — cost figures may be out of date', 'attention'));
+
+    const figure = parsed.computeUsd !== undefined
+      ? costFormatUsd(parsed.computeUsd)
+      : parsed.runCount !== undefined
+        ? counted(parsed.runCount, 'run', 'runs')
+        : 'Recorded';
+    const caption = parsed.computeUsd !== undefined
+      ? [parsed.month, parsed.runCount !== undefined ? counted(parsed.runCount, 'care run', 'care runs') : '', parsed.stale ? 'stale' : ''].filter(Boolean).join(' · ')
+      : [parsed.month, 'compute cost not recorded', parsed.stale ? 'stale' : ''].filter(Boolean).join(' · ');
+    const tone: Tone = parsed.stale ? 'attention' : 'neutral';
+    const note = parsed.notice || 'Operational care economics for transparency only — never billing or an invoice.';
+    return {
+      figure,
+      caption,
+      rows,
+      tone,
+      note,
+      question: CARE_COST_ASK,
+    };
+  });
+  if (parsed.state === 'read' && parsed.stale && built.state === 'live') {
+    const hasRefresh = built.actions.some(a => a.kind === 'refresh');
+    return {
+      ...built,
+      state: 'stale',
+      actions: hasRefresh ? built.actions : [{ kind: 'refresh', label: 'Read again' }, ...built.actions],
+    };
+  }
+  return built;
+}
+
 // The mod's word for care as a whole, as a sentence.
 const CARE_SAYS: Record<Word, string> = {
   ok: 'Care is on plan', 'not selected': 'No care is selected', attention: 'Care needs attention', failed: 'Care has failed',
@@ -1928,8 +2294,11 @@ const CARE_SAYS: Record<Word, string> = {
 export const CARE_READS = ['inventory_freshness', 'care_status', 'server_overview'] as const;
 export function carePage(reads: Reads, zone = UTC): Page {
   const all = checkAll(reads, {}, zone);
+  const costSrc = careCostSource(all);
   const cards: Card[] = [
-    nightsCard(all), planCard(all), exceptionsCard(all), evidenceCard(all), webrootCard(all), exposureCard(all),
+    nightsCard(all), planCard(all), exceptionsCard(all), evidenceCard(all),
+    ...(costSrc ? [careCostCard(all, costSrc)] : []),
+    webrootCard(all), exposureCard(all),
   ].map(c => ({ ...c, badge: badge(c.state, c.tone) }));
   // A reader older than the web root check sends no webroot_check: that card says so and does not
   // feed the headline.
@@ -1940,7 +2309,8 @@ export function carePage(reads: Reads, zone = UTC): Page {
   // And a reader older than the nights read, or care not read from a scheduled plan, sends no nights.
   const c = all.care_status;
   const noNights = c.state === 'read' && nightsOf(c.value).state === 'absent';
-  const headline = headlineFor(headlineCards(headlineCards(headlineCards(cards, 'webroot', older), 'exposure', olderExposure), 'care-nights', noNights), all, () => {
+  // Care economics is operational transparency only and never overrides Care's headline standing.
+  const headline = headlineFor(headlineCards(headlineCards(headlineCards(headlineCards(cards, 'webroot', older), 'exposure', olderExposure), 'care-nights', noNights), 'care-cost', true), all, () => {
     const web = older ? undefined : cards.find(k => k.id === 'webroot');
     const need = web && web.tone !== 'neutral' && web.tone !== 'ok' ? webrootNeed(value(all, 'server_overview')) : undefined;
     if (need?.tone === 'failed') return { tone: 'failed', text: need.value[0]!.toUpperCase() + need.value.slice(1) };
@@ -2332,13 +2702,17 @@ function serverChangesCard(all: All): Unbadged {
   });
 }
 
-type StackUpdateHistoryItem = { label: string; detail: string; at?: string | undefined; tone: Tone };
-type CooldownQueueItem = { label: string; detail: string; tone: Tone };
+type StackUpdateHistoryItem = { label: string; detail: string; at?: string | undefined; ring: string; tone: Tone };
+type CooldownQueueItem = { label: string; detail: string; ring: string; fastTrack: boolean; tone: Tone };
 type StackUpdatesParsed =
   | { state: 'absent' }
   | { state: 'odd' }
   | { state: 'unrecorded'; reason: string }
-  | { state: 'read'; ringLine: string; cooldownHours: number; queue: CooldownQueueItem[]; recent: StackUpdateHistoryItem[] };
+  | { state: 'read'; ringLine: string; ringOrder: string[]; currentRing: string; cooldownHours: number; queue: CooldownQueueItem[]; recent: StackUpdateHistoryItem[] };
+
+const DEFAULT_RING_ORDER = ['lab', 'sw-agency-1', 'prod', 'platform-core'] as const;
+const declaredUpdatePolicy = (cooldownHours: number) =>
+  `R1/R2 standing-eligible after ${cooldownHours}h soak · R3 reboots & DB migrations human-gated; eligibility is not approval — owner approval required`;
 
 function suText(rec: Record<string, unknown>, keys: readonly string[], width = 64): string {
   for (const key of keys) {
@@ -2360,6 +2734,8 @@ function parseStackUpdates(o: ServerOverview, zone: string): StackUpdatesParsed 
   }
   const cooldownHours = count(raw.cooldown_hours) ? raw.cooldown_hours : 72;
   let ringLine = '';
+  let ringOrder: string[] = [];
+  let currentRing = '';
   const ringObj = raw.rolling_ring ?? raw.ring_status;
   if (typeof ringObj === 'string') {
     ringLine = plain(ringObj, 120);
@@ -2368,27 +2744,40 @@ function parseStackUpdates(o: ServerOverview, zone: string): StackUpdatesParsed 
       ? ringObj.order.filter((x): x is string => typeof x === 'string').map(x => plain(x, 32)).filter(Boolean)
       : [];
     const current = suText(ringObj, ['current_ring', 'current', 'ring'], 32);
+    currentRing = current;
     const status = suText(ringObj, ['status', 'state'], 32);
     const stages = Array.isArray(ringObj.stages) ? ringObj.stages : [];
+    const stageNames: string[] = [];
     const stageParts = stages.flatMap(st => {
       if (!object(st)) return [];
       const n = suText(st, ['ring', 'name'], 24);
       const s = suText(st, ['status', 'state'], 24);
+      if (n) stageNames.push(n);
       return n ? [s ? `${n} (${s})` : n] : [];
     });
+    if (stageNames.length) ringOrder = stageNames;
+    else if (order.length) ringOrder = order;
     if (stageParts.length) ringLine = stageParts.join(' → ');
     else if (order.length) ringLine = [order.join(' → '), current ? `current: ${current}` : '', status].filter(Boolean).join(' · ');
     else ringLine = [current ? `ring ${current}` : '', status].filter(Boolean).join(' · ');
   } else if (Array.isArray(raw.ring_order)) {
-    ringLine = raw.ring_order.filter((x): x is string => typeof x === 'string').map(x => plain(x, 24)).filter(Boolean).join(' → ');
+    ringOrder = raw.ring_order.filter((x): x is string => typeof x === 'string').map(x => plain(x, 24)).filter(Boolean);
+    ringLine = ringOrder.join(' → ');
   } else if (Array.isArray(raw.rings)) {
+    const stageNames: string[] = [];
     const stageParts = raw.rings.flatMap(st => {
-      if (typeof st === 'string') return [plain(st, 24)].filter(Boolean);
+      if (typeof st === 'string') {
+        const cleaned = plain(st, 24);
+        if (cleaned) stageNames.push(cleaned);
+        return cleaned ? [cleaned] : [];
+      }
       if (!object(st)) return [];
       const n = suText(st, ['ring', 'name'], 24);
       const s = suText(st, ['status', 'state'], 24);
+      if (n) stageNames.push(n);
       return n ? [s ? `${n} (${s})` : n] : [];
     });
+    ringOrder = stageNames;
     ringLine = stageParts.join(' → ');
   }
 
@@ -2400,12 +2789,22 @@ function parseStackUpdates(o: ServerOverview, zone: string): StackUpdatesParsed 
     const name = suText(item, ['name', 'component', 'stack', 'untrusted_name'], 48) || 'Queued update';
     const target = suText(item, ['target_version', 'to', 'version'], 32);
     const status = suText(item, ['status', 'state'], 32);
+    const ring = suText(item, ['ring', 'target_ring', 'stage'], 32);
     const rem = count(item.remaining_hours) ? `${item.remaining_hours}h left` : '';
     const eligibleAt = suText(item, ['eligible_at'], 40);
     const eligibleText = eligibleAt && whenZ(eligibleAt) !== 'unknown time' ? `eligible ${localTime(eligibleAt, zone)}` : '';
     const sec = item.security === true;
-    const detail = [target ? `→ ${target}` : '', sec ? 'security' : '', status || rem || eligibleText || `${cooldownHours}h cooldown`].filter(Boolean).join(' · ');
-    queue.push({ label: name, detail, tone: sec ? 'attention' : 'neutral' });
+    const fastTrack = item.fast_track === true || item.emergency_cve === true || item.lane === 'cve-fast-track';
+    const laneLabel = fastTrack ? 'Emergency CVE fast-track' : `${cooldownHours}h cooldown`;
+    const timing = status || rem || eligibleText;
+    const detail = [
+      target ? `→ ${target}` : '',
+      sec ? 'security' : '',
+      timing,
+      laneLabel,
+      ring ? `ring: ${ring}` : '',
+    ].filter(Boolean).join(' · ');
+    queue.push({ label: name, detail, ring, fastTrack, tone: (sec || fastTrack) ? 'attention' : 'neutral' });
   }
 
   const rawRecent = raw.recent_updates ?? raw.history ?? raw.rollouts;
@@ -2415,6 +2814,7 @@ function parseStackUpdates(o: ServerOverview, zone: string): StackUpdatesParsed 
     if (!object(item)) return { state: 'odd' };
     const name = suText(item, ['name', 'stack', 'target', 'component', 'untrusted_name'], 48) || 'Stack update';
     const kind = suText(item, ['kind', 'category'], 20);
+    const ring = suText(item, ['ring', 'target_ring', 'stage'], 32);
     const from = suText(item, ['from', 'from_version'], 28);
     const to = suText(item, ['to', 'to_version', 'version'], 28);
     const ver = from && to ? `${from} → ${to}` : to;
@@ -2424,11 +2824,11 @@ function parseStackUpdates(o: ServerOverview, zone: string): StackUpdatesParsed 
     const tone: Tone = /fail|error|rolled[-_ ]?back/i.test(outcome) ? 'failed'
       : /warn|attention|pending|uncertain/i.test(outcome) ? 'attention'
       : 'neutral';
-    const detail = [kind, ver, atShown, outcome].filter(Boolean).join(' · ') || 'Recorded update';
-    recent.push({ label: name, detail, at: atShown ? atRaw : undefined, tone });
+    const detail = [kind, ver, ring ? `ring: ${ring}` : '', atShown, outcome].filter(Boolean).join(' · ') || 'Recorded update';
+    recent.push({ label: name, detail, at: atShown ? atRaw : undefined, ring, tone });
   }
 
-  return { state: 'read', ringLine, cooldownHours, queue, recent };
+  return { state: 'read', ringLine, ringOrder, currentRing, cooldownHours, queue, recent };
 }
 
 function stackUpdatesCard(all: All): Unbadged {
@@ -2461,13 +2861,43 @@ function stackUpdatesCard(all: All): Unbadged {
     if (stampLocal && stampRaw) rows.push(...utcProof('OS unattended stamp', stampRaw, all.zone));
     if (aptLocal && aptRaw) rows.push(...utcProof('apt-daily-upgrade exit', aptRaw, all.zone));
 
-    // 2. 72h Cooldown & Rolling-Ring Queue (v0.24 stack_updates when enrolled).
+    // 2. 72h Cooldown & Rolling-Ring Queue (v0.24+ stack_updates when enrolled).
     if (parsed.state === 'read') {
       const ringText = parsed.ringLine || 'Ring not reported';
-      const queueSummary = parsed.queue.length
-        ? `${counted(parsed.queue.length, 'update', 'updates')} in ${parsed.cooldownHours}h cooldown`
-        : `0 queued (${parsed.cooldownHours}h cooldown)`;
+      const fastTrackCount = parsed.queue.filter(q => q.fastTrack).length;
+      const cooldownCount = parsed.queue.length - fastTrackCount;
+      const queueSummary = parsed.queue.length === 0
+        ? `0 queued (${parsed.cooldownHours}h cooldown)`
+        : [
+            fastTrackCount > 0 ? `${fastTrackCount} Emergency CVE fast-track` : '',
+            cooldownCount > 0 ? `${counted(cooldownCount, 'update', 'updates')} in ${parsed.cooldownHours}h cooldown` : '',
+          ].filter(Boolean).join(' · ');
       rows.push(row('72h cooldown & ring', `${ringText} · ${queueSummary}`, parsed.queue.some(q => q.tone === 'attention') ? 'attention' : 'neutral'));
+      const totalRingItems = parsed.queue.length + parsed.recent.length;
+      let pipelineText: string;
+      if (parsed.ringOrder.length === 0) {
+        pipelineText = `Ring order not reported (default: ${DEFAULT_RING_ORDER.join(' → ')})`;
+        if (totalRingItems > 0) pipelineText += ` · unassigned: ${totalRingItems}`;
+      } else {
+        const listed = new Set(parsed.ringOrder.map(r => r.toLowerCase()));
+        const pipelineParts = parsed.ringOrder.map(ringName => {
+          const key = ringName.toLowerCase();
+          const qCount = parsed.queue.filter(q => q.ring.toLowerCase() === key).length;
+          const rCount = parsed.recent.filter(r => r.ring.toLowerCase() === key).length;
+          const counts = qCount && rCount
+            ? `${qCount} queued, ${rCount} recent`
+            : qCount ? `${qCount} queued`
+            : rCount ? `${rCount} recent`
+            : '';
+          const active = parsed.currentRing && parsed.currentRing.toLowerCase() === key ? ' [current]' : '';
+          return `${ringName}${active}${counts ? ` (${counts})` : ''}`;
+        });
+        const unassigned = parsed.queue.filter(q => !q.ring || !listed.has(q.ring.toLowerCase())).length
+          + parsed.recent.filter(r => !r.ring || !listed.has(r.ring.toLowerCase())).length;
+        pipelineText = pipelineParts.join(' → ') + (unassigned > 0 ? ` · unassigned: ${unassigned}` : '');
+      }
+      rows.push(row('Rolling ring pipeline', pipelineText));
+      rows.push(row('Declared update policy', declaredUpdatePolicy(parsed.cooldownHours)));
       for (const q of parsed.queue.slice(0, 6)) rows.push(row(`Cooldown: ${q.label}`, q.detail, q.tone));
       for (const r of parsed.recent.slice(0, 6)) {
         rows.push(row(r.label, r.detail, r.tone));
@@ -2789,8 +3219,32 @@ type WpFleetParsed =
 
 const WP_PREVIEW_ASK = {
   label: 'Preview Update / Approval Plan',
-  question: 'Prepare a read-only rehearsed-update and approval-card preview for the WordPress sites shown here, including 72h cooldown eligibility, backups, and restore-proof prerequisites. Make no changes.',
+  question: 'Prepare a read-only rehearsed-update and approval-card preview for the WordPress sites shown here, including 72h cooldown eligibility, backups, and restore-proof prerequisites, or outline a zero-impact WordPress Playground Blueprint staging preview (siteworthy reprint) once restore proof is verified. Make no changes.',
 };
+
+function wpHasRestoreProof(all: All): boolean {
+  if (all.partial) return false;
+  const f = all.inventory_freshness;
+  const read = all.care_status;
+  if (f.state !== 'read' || !f.current || f.value.stale || f.value.reader_clock_status !== 'ok' || collectionCount(f.value) > 0) return false;
+  if (read.state !== 'read' || !read.current) return false;
+  const c = read.value;
+  if (collectionCount(c) > 0 || c.reader_clock_status !== 'ok' || c.observed_at !== f.value.observed_at) return false;
+  if (c.care_status.availability === 'not_configured') return false;
+  const source = c.care_source ?? c.care_expectations?.source;
+  if (source) {
+    if (source.availability !== 'verified' || source.reason === 'recorded-failed') return false;
+    if (source.kind === 'native-cycle' && source.reason !== 'verified-selected-bundles') return false;
+  } else if (c.care_status.log_availability !== 'verified') {
+    return false;
+  }
+  const expectations = c.care_expectations?.expectations ?? [];
+  return expectations.some(e => e.kind === 'recovery-check' && word(e.state) === 'ok');
+}
+
+const wpReprintRow = (all: All) => wpHasRestoreProof(all)
+  ? row('Staging preview (Reprint)', 'Ask Figaro for a read-only WordPress Playground Blueprint (siteworthy reprint) from verified backups without touching production')
+  : row('Staging preview (Reprint)', 'Restore proof needed first — verify a recent backup and matching restore check before preparing a read-only WordPress Playground Blueprint (siteworthy reprint)');
 
 function wpFleetText(rec: Record<string, unknown>, keys: readonly string[], width = 48): string {
   for (const key of keys) {
@@ -2960,6 +3414,7 @@ function wpFleetCard(all: All): Unbadged {
         rows.push(row(stack.displayName, `${summary.value} · container-only`, summary.tone));
         if (stack.volumes.length) rows.push(proof(`${stack.displayName} volumes`, stack.volumes.join(', ')));
       }
+      rows.push(wpReprintRow(all));
       const totalSites = parsed.sites.length + extra.length;
       const tones = rows.map(r => r.tone);
       const tone = worstTone(tones);
@@ -2984,6 +3439,7 @@ function wpFleetCard(all: All): Unbadged {
         rows.push(proof(`${stack.displayName} stack`, `${stack.stackKey} (${stack.containers.map(c => c.name).slice(0, 4).join(', ')})`));
       }
       if (detected.length > 10) rows.push(row('More WordPress stacks', String(detected.length - 10)));
+      rows.push(wpReprintRow(all));
       const enrolledNote = parsed.state === 'unrecorded'
         ? `Live WordPress stacks observed from Docker containers. WordPress-internal plugin, theme, and update inventory awaits v0.24 fleet-snapshot enrollment (${parsed.reason}).`
         : 'Live WordPress stacks observed from Docker containers. WordPress-internal plugin, theme, and update inventory awaits v0.24 fleet-snapshot enrollment.';

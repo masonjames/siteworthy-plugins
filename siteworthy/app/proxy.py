@@ -440,9 +440,9 @@ def update_command():
 # arbitrary nested objects: each exposure finding's licence notices, care
 # limits, operator evidence and the metadata of later readers must survive.
 OVERVIEW_REFERENCES = (
-    "apt_authentication_evidence", "apt_policy_evidence", "exposure", "host_figures",
+    "apt_authentication_evidence", "apt_policy_evidence", "care_cost", "exposure", "host_figures",
     "kernel_boot_artifacts", "package_exceptions", "package_summary", "package_transactions",
-    "reboot_evidence", "service_libc", "sites", "snap_evidence", "support_window",
+    "reboot_evidence", "service_libc", "sites", "snap_evidence", "sre_diagnosis", "support_window",
     "tailscale_evidence", "updater_execution", "updater_policy", "webroot_check",
 )
 
@@ -520,6 +520,8 @@ def limited_overview(message):
         if isinstance(data.get(key), dict):
             data[key] = {k: v for k, v in data[key].items() if k not in detail}
     for key, list_fields in (
+        ("sre_diagnosis", ("incidents", "coverage_gaps")),
+        ("care_cost", ("upcoming_renewals",)),
         ("wp_fleet", ("sites",)),
         ("stack_updates", ("recent_updates", "pending_queue", "cooldown_queue")),
     ):
@@ -537,7 +539,7 @@ def limited_overview(message):
         ("security_offers",), ("receipt_log", "maintenance", "local_recovery", "supplied_signed_recovery"),
         ("reader_version", "reader_version_known", "runtime_observation_stale"),
         ("dokploy_projects_known", "dokploy_view", "dokploy_coverage", "counts"),
-        ("wp_fleet",), ("stack_updates",), ("sites",),
+        ("sre_diagnosis",), ("care_cost",), ("wp_fleet",), ("stack_updates",), ("sites",),
     ):
         additions = {k: data[k] for k in group if k in data}
         if not additions:
@@ -621,9 +623,11 @@ def bound_overview(message):
     block["text"] = overview_text(data)
     if len(frame(message)) <= OVERVIEW_LIMIT:
         return
-    # Preserve compact wp_fleet and stack_updates summaries before dropping into size-limit error.
+    # Preserve compact sre_diagnosis, care_cost, wp_fleet and stack_updates summaries before dropping into size-limit error.
     trimmed_summaries = False
     for key, list_fields in (
+        ("sre_diagnosis", ("incidents", "coverage_gaps")),
+        ("care_cost", ("upcoming_renewals",)),
         ("wp_fleet", ("sites",)),
         ("stack_updates", ("recent_updates", "pending_queue", "cooldown_queue")),
     ):
@@ -654,6 +658,16 @@ def bound_overview(message):
                 section["brief_compacted"] = orig_compacted
             else:
                 section.pop("brief_compacted", None)
+    # sre_diagnosis is derived from observations already kept in server_overview;
+    # omit it with an explicit marker before dropping into a size-limit error.
+    if isinstance(data.get("sre_diagnosis"), dict):
+        saved_sre = data.pop("sre_diagnosis")
+        data["sre_diagnosis_omitted"] = True
+        block["text"] = overview_text(data)
+        if len(frame(message)) <= OVERVIEW_LIMIT:
+            return
+        data.pop("sre_diagnosis_omitted", None)
+        data["sre_diagnosis"] = saved_sre
     limited_overview(message)
 
 
@@ -700,7 +714,11 @@ def compact_overview(result):
         image["notice"] = "One image only. Restart need unknown."
     data["notice"] += (" Saved evidence only. No live health, eligibility or authority implied."
                        " Keep cited advisory links and licence notices.")
-    block["text"] = overview_text(data)
+    text = overview_text(data)
+    if len(text.encode("utf-8")) >= 11 * 1024 and _compact_summary_section(
+            data.get("sre_diagnosis"), ("incidents", "coverage_gaps")):
+        text = overview_text(data)
+    block["text"] = text
     return True
 
 
