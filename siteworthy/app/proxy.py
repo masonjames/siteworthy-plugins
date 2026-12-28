@@ -139,7 +139,8 @@ CONNECTION = "siteworthy/connection"
 CONNECTIONS_META = "siteworthy/connections"
 SCOPES_META = "siteworthy/scopes"
 RESERVED_META = (CONNECTION, SESSION, CONNECTIONS_META, SCOPES_META)
-KNOWN_TOOLS = frozenset(summary.CHECK_TOOLS) | {OPEN, FLEET, "fleet_summary", "fleet_drift"}
+KNOWN_TOOLS = frozenset(summary.CHECK_TOOLS) | {
+    OPEN, FLEET, "fleet_summary", "fleet_drift", "dokploy_live", "dokploy_live_service", "dokploy_live_logs"}
 # Delays (seconds) before each retry when the reader exits 255 before sending any byte.
 RETRY_BACKOFF = (0.5, 1.5)
 FLEET_OVERALL_TIMEOUT = 5.0

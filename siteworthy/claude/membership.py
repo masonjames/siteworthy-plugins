@@ -26,11 +26,11 @@ import sys
 import time
 
 # Pins. The account service's address and the public key of the token key.
-# The production key is made by Mason (docs/membership-token.md); until its
-# public key is pinned here, no token is accepted and sign-in says so.
+# The private half stays in 1Password and the account service
+# (docs/membership-token.md). With no key here, no token is accepted.
 ACCOUNT_URL = "https://account.siteworthy.dev"
 MEMBERSHIP_KEY_ID = "swm-1"
-MEMBERSHIP_PUBLIC_KEY = ""
+MEMBERSHIP_PUBLIC_KEY = "af5234625d24341365d1c4da67148d566d05a51fc4c7c06cbfd7fb8ae9d8c50f"
 OFFLINE_DAYS = 14
 # Refresh a token once it is a week old, when online.
 REFRESH_AFTER_DAYS = 7
@@ -154,7 +154,7 @@ def read_token(token, keys=None):
     if not ed25519_verify(bytes.fromhex(public), DOMAIN + parts[1].encode("ascii"), signature):
         return None
     whole = lambda v: type(v) is int and 0 < v < 2 ** 53
-    if (not whole(claims["member"]) or claims["plan"] != "club"
+    if (not whole(claims["member"]) or claims["plan"] not in ("club", "agency")
             or claims["state"] not in ("active", "grace", "ended")
             or not (claims["server"] is None or (type(claims["server"]) is str and SERVER.fullmatch(claims["server"])))
             or not whole(claims["iat"]) or not whole(claims["exp"]) or claims["exp"] <= claims["iat"]):
@@ -184,11 +184,14 @@ def describe(claims, now):
     state = life(claims, now)
     if state == "expired":
         return "Siteworthy membership: signed out (the stored sign-in ended " + day(claims["exp"] + OFFLINE_DAYS * DAY) + "). Sign in again."
+    agency = claims["plan"] == "agency"
     if claims["state"] == "ended":
-        words = "Club membership ended · security fixes still download"
+        words = ("Agency plan" if agency else "Club membership") + " ended · security fixes still download"
     else:
-        words = "Club, " + claims["state"]
-    words += " · server " + (claims["server"] or "not registered yet")
+        words = ("Agency, " if agency else "Club, ") + claims["state"]
+    # An agency has several servers; its account page lists them.
+    if not agency:
+        words += " · server " + (claims["server"] or "not registered yet")
     until = day(claims["exp"] + OFFLINE_DAYS * DAY)
     if state == "offline":
         return "Siteworthy membership: " + words + " · offline, works until " + until + ". Connect to refresh."
@@ -253,6 +256,8 @@ def note_plan(claims, now):
     """Leave the plan for the Member start line in `first-run` (issue #986), so
     the start line never reads the token. A current or offline Club token keeps
     `plan=club` and the registered `server`; a verified end leaves only the closed plan marker.
+    An Agency token does the same with `plan=agency`. An earlier `plan=agency` stays
+    unless a current or offline token says otherwise.
     Every other value, such as an earlier free scan, stays. The start line is a
     help, not a gate: a file that cannot be written leaves the token kept."""
     try:
@@ -270,14 +275,15 @@ def note_plan(claims, now):
 
 def update_plan(directory, claims, now):
     marker = launcher.locked_first_run(directory)
-    if marker.get("plan") == "agency":
+    live = claims is not None and life(claims, now) != "expired"
+    if marker.get("plan") == "agency" and not live:
         return
     kept = {k: v for k, v in marker.items() if k not in ("plan", "server")}
-    if claims is not None and claims["state"] == "ended" and life(claims, now) != "expired":
-        kept["plan"] = "club-ended"
-    elif claims is not None and life(claims, now) != "expired":
-        kept["plan"] = "club"
-        if claims["server"]:
+    if live and claims["state"] == "ended":
+        kept["plan"] = claims["plan"] + "-ended"
+    elif live:
+        kept["plan"] = claims["plan"]
+        if claims["plan"] == "club" and claims["server"]:
             kept["server"] = claims["server"]
     if kept == marker:
         return

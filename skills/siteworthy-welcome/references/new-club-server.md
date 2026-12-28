@@ -52,18 +52,23 @@ is provisional while the live data size is unknown.
 
 A new server with a working admin SSH login is ready for the Club installer.
 The member runs the install. It uses a **separate public reader key** made on
-their own computer. Start with the install kit's check-only command:
+their own computer. Start with the check-only command on the server:
 
 ```sh
-python3 -I install_server.py --check
+curl -fsSL https://siteworthy.dev/server.sh | sudo sh -s -- --check
 ```
 
+If it answers 404, the installer is not published yet. Say so and stop.
 If a check fails, give the next step for that check. A passing check is
 permission for nothing. Explain what the full install adds and wait for the
-member's yes. The full install requires the actual client and release
-values. Never invent them or give a command with placeholder values as a
-ready-to-run command. The kit's installer requests membership through the
-browser. No provider API token is involved.
+member's yes. Then, on their computer, run
+`sh <plugin root>/bin/siteworthy-mcp --server-command`. It makes the reader key
+once and prints the full command. Give that command unchanged; never write one
+yourself. The installer requests membership through the browser. No provider
+API token is involved.
+
+The first run ends by asking for Dokploy's admin account, through the SSH
+tunnel it prints. After the member makes it, they run the same command again.
 
 ## Local invite
 
@@ -72,14 +77,13 @@ out of chat, even if an older kit says “Give Figaro this line to connect:”.
 Use the reader invite only. Have the member verify the address, port,
 reader host key and enrolled public key independently. Stop on a mismatch.
 
-On the original computer, split the reader invite at ` ; ` into a local
-file with one `reader` line and one `site` line. Never run the invite as
-a shell command. Only use a matching kit that supports `--use-club-key`.
+On the original computer, the member runs
+`sh <plugin root>/bin/siteworthy-mcp --server-connect` in their own terminal
+and pastes the reader invite there. Never run the invite as a shell command.
 The command saves local connection settings and checks the reader. Get
-the member's agreement before it reads. For the first connection, the member
-runs `sh <kit>/connect.sh --use-club-key <invite>` with the actual local paths
-in the clean account that holds the dedicated key pair. For a later check,
-use the unchanged invite without the flag.
+the member's agreement before it reads. If the check fails, they can run it
+again with the unchanged invite. An agency kit's
+`connect.sh --use-club-key <invite>` does the same from a two-line file.
 
 Only say “I can see your server” after the Club reader returns its saved
 server overview. Continue with the first-week restore goal as for an

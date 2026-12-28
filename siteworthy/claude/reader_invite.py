@@ -217,6 +217,13 @@ Host {self.host}
             previous = "".join(name + "\n" for name in old).encode() if old else None
             write(self.waiting, data, previous=previous)
 
+    def reader_state(self):
+        """True when any reader's connection, selection, settings or host pin is saved here."""
+        return present(self.config) and any(
+            name in ("connection", "connections", "current", "waiting")
+            or name.startswith(("ssh-agency-reader", "known_hosts-agency-reader"))
+            for name in os.listdir(self.config))
+
     def preflight(self, names):
         # Do this before offering a public key and again before installing.
         # Never turn a dangling selection into a working connection by
@@ -316,8 +323,10 @@ Host {self.host}
             require(existing or action == "club",
                     "verify the enrolled Club key and invitation before first use with --use-club-key")
             require(present(self.key) and present(self.pub), "the pre-created Club reader pair is required")
-            require(existing or not present(self.config) or not any(self.config.iterdir()),
-                    "use a clean Club setup home for the first handoff")
+            # A saved scan, a sign-in or a voice choice may already be here. Another
+            # reader may not: its files and this one's cannot share a computer account.
+            require(existing or not self.reader_state(),
+                    "this account already reads another server. Connect the new one from a separate computer account")
         elif action == "finish":
             require(sites == (self.server + ":siteworthy-reader-only",) and present(self.pending),
                     "there is no matching pending reader. Use the ordinary invite to recheck an established connection")

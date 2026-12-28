@@ -28,7 +28,7 @@ no reader, follow New. With a reader, offer the summary.
 | `Siteworthy: new here.` | New |
 | `Siteworthy: <site> was checked <age>.` | Scanned |
 | `Siteworthy: you are in the Club.` or `you are on an Agency plan.` | Member, no server |
-| `Siteworthy: your Club membership ended.` | Ended. Keep any connection and scan facts. |
+| `Siteworthy: your Club membership ended.` or `your Agency plan ended.` | Ended. Keep any connection and scan facts. |
 | `Siteworthy (<name>): access not confirmed.` | Waiting |
 | `status not checked` | Offer a check on a greeting. Never infer consent, access or health. |
 | `Siteworthy: first connected session on this computer.` | Connected, first time |
@@ -164,6 +164,7 @@ Existing reader access is separate.
 4. For lines starting with `Siteworthy membership: Club membership ended`, follow Ended.
    For lines starting with `Siteworthy membership: Club,`, report the state
    and any offline limit. Neither proves a server connection.
+   Treat `Siteworthy membership: Agency` lines the same way.
 
 Follow safe next steps from other replies. Never retry automatically or run a
 startup summary on sign-in.

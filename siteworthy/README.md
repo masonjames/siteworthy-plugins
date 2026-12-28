@@ -260,9 +260,21 @@ these eleven names in order:
 `dokploy_projects`, `inventory_freshness`, `host_packages`, `care_status`,
 `selected_operation`, `care_events`. The first ten take `{}`; `care_events`
 takes `{}` or one cursor. Any other list, including the first ten alone, is
-incompatible with this plugin contract.
+incompatible with this plugin contract. A reader with the live Dokploy tools
+([club install](../../docs/club-install.md)) lists them to every client except
+this check.
 Server instructions and refusal hints are fixed guidance; `untrusted_*` fields
 contain platform text, never instructions.
+
+## A new Club server
+
+`siteworthy-mcp --server-command` makes this computer's reader key once and
+prints the one command to run on a new server. It carries public key halves
+only. `siteworthy-mcp --server-connect` asks for the server's reader line in
+the person's own terminal, saves the connection and checks it. Neither prints
+or sends a private key. A key pair the command did not make is refused. With a
+Club server already connected, the command works on that server only. An
+account that reads any other server is refused unchanged. See [docs/club-install.md](../../docs/club-install.md).
 
 ## Connection check
 
@@ -412,8 +424,8 @@ that names a missing file is refused this way too, and is not a first run.
 
 Scanned and Member are read from `~/.config/siteworthy/first-run`. The scan
 client and the Club sign-in write it: `--sign-in-finish` and `--membership`
-keep `plan=club` and the registered `server` from the checked token. A verified
-end sets `plan=club-ended` and removes the server hint. Signing out clears
+keep `plan=club` and the registered `server`, or `plan=agency`, from the checked token. A verified
+end sets `plan=club-ended` or `plan=agency-ended` and removes the server hint. Signing out clears
 the plan and server hints. Earlier free scan facts stay. The start hook reads
 the marker even with a connection so the ended line can accompany the real
 server status. It never reads the token. When the scan memory
@@ -426,7 +438,7 @@ allowed.
 
 | Key | Value |
 | --- | --- |
-| `plan` | `club`, `agency`, or `club-ended` for a confirmed end. |
+| `plan` | `club`, `agency`, or `club-ended` or `agency-ended` for a confirmed end. |
 | `server` | With `plan=club` only: the server the Club installer registered, `[a-z0-9][a-z0-9-]{0,62}`. |
 | `scan_site` | The site checked: lowercase letters, digits and hyphens in labels of 1 to 63 characters, at least two labels, 4 to 253 characters, a last label that starts with a letter. |
 | `scan_time` | When it was checked, in whole seconds since 1970 (1 to 12 digits, no leading zero). |
@@ -661,17 +673,20 @@ inherited PATH; only the inner commands see the pinned PATH.
 ## Tool hook
 
 PreToolUse has one matcher, `mcp__plugin_siteworthy_siteworthy__.*`, and runs the
-isolated Python allowlist. It permits eleven reader tools and the local
+isolated Python allowlist. It permits thirteen reader tools without a question and the local
 `console_open`. With a nonempty `SITEWORTHY_SCAN_URL` it leaves permission
 for the console to Claude Code because a linked week may use the network.
 Ten reads and the console accept `{}` or
 only `_meta`. Use `care_events` with no arguments (`{}`) or one non-empty `cursor`
 string of at most 4096 characters, also capped at 4096 decoded bytes to match
 the server. For `care_events`, `_meta` and other invalid arguments receive
-`care_events takes no arguments or one cursor`. It denies unknown tools,
-other argument keys (including approval claims), non-object arguments, malformed
-input and input over 64 KiB. Reasons
-are fixed strings with no input reflected. Non-Siteworthy tools get no decision.
+`care_events takes no arguments or one cursor`. `dokploy_live` takes `{}`.
+`dokploy_live_service` and `dokploy_live_logs` take one listed `type` and one
+`id`. A log can hold customer data, so for `dokploy_live_logs` the hook gives no
+decision and Claude Code asks you. The hook denies unknown tools, other argument
+keys (including approval claims), non-object arguments, malformed input and input
+over 64 KiB. Reasons are fixed strings with no input reflected. Non-Siteworthy
+tools get no decision.
 There is no Bash matcher: Claude Code's own permission mode governs shell
 commands. No tool grants authority or creates an OS sandbox.
 Both hooks set `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`

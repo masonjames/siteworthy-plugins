@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 import sys
 
 PREFIX = "mcp__plugin_siteworthy_siteworthy__"
@@ -12,6 +13,13 @@ TOOLS = frozenset((
     "care_status", "selected_operation",
 ))
 N6C_CARE_EVENTS = "care_events"
+# Reads that ask Dokploy now, and the types each one takes with an ID.
+DOKPLOY_LIVE = {
+    "dokploy_live": (),
+    "dokploy_live_service": ("application", "compose"),
+    "dokploy_live_logs": ("application", "compose", "deployment"),
+}
+DOKPLOY_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 N6C_CURSOR_MAX = 4096
 MAX_INPUT = 64 * 1024
 
@@ -46,7 +54,7 @@ def main():
     if not isinstance(name, str) or not name.startswith(PREFIX):
         return
     tool = name[len(PREFIX):]
-    if tool not in TOOLS and tool not in (N6C_CARE_EVENTS, "console_open"):
+    if tool not in TOOLS and tool not in DOKPLOY_LIVE and tool not in (N6C_CARE_EVENTS, "console_open"):
         decision("deny", "unknown Siteworthy tool")
         return
     arguments = event.get("tool_input")
@@ -59,11 +67,21 @@ def main():
         if not valid:
             decision("deny", "care_events takes no arguments or one cursor")
             return
+    elif DOKPLOY_LIVE.get(tool):
+        valid = isinstance(arguments, dict) and arguments.keys() == {"type", "id"}
+        if not (valid and arguments["type"] in DOKPLOY_LIVE[tool] and type(arguments["id"]) is str
+                and DOKPLOY_ID.fullmatch(arguments["id"])):
+            decision("deny", "this read takes one listed type and one Dokploy ID")
+            return
     elif not isinstance(arguments, dict) or not arguments.keys() <= {"_meta"}:
         decision("deny", "Siteworthy tools take no arguments")
         return
     if tool == "console_open" and os.environ.get("SITEWORTHY_SCAN_URL"):
         # A separately linked week may involve a service request. Defer to the client.
+        return
+    if tool == "dokploy_live_logs":
+        # A log can hold customer data, and the answer goes to the AI provider.
+        # Defer to the client, which asks the person.
         return
     decision("allow", "read-only Siteworthy tool")
 

@@ -94,7 +94,10 @@ if [ "${1-}" = --client ]; then
         - host_packages
         - care_status
         - selected_operation
-        - care_events\n' "$launcher"
+        - care_events
+        - dokploy_live
+        - dokploy_live_service
+        - dokploy_live_logs\n' "$launcher"
             ;;
         dsh)
             printf '%s\n' "- insert:

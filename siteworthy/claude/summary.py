@@ -108,6 +108,8 @@ GEMINI_UPDATE = KIT_UPDATE + "gemini extensions update siteworthy"
 NEW = "Siteworthy: new here. Ask Figaro how to start with or without an invite."
 ENDED = ("Siteworthy: your Club membership ended. Your sites stay on your server. "
          "You can still approve changes, read receipts, restore a backup and keep your sites.")
+AGENCY_ENDED = "Siteworthy: your Agency plan ended." + ENDED.split("ended.", 1)[1]
+ENDINGS = {"club-ended": ENDED, "agency-ended": AGENCY_ENDED}
 PLANS = {"club": "you are in the Club", "agency": "you are on an Agency plan"}
 MEMBER = "Siteworthy: %s. Your server is not connected yet. Ask Figaro how to connect it."
 # The Club's Member line says what is not done yet (issue #986): the Club
@@ -489,7 +491,7 @@ def first_run_marker(*, raw=None):
     not exactly the documented shape."""
     patterns = {"server": NAME, "scan_site": SITE, "scan_time": SCAN_TIME, "scan_needs_you": SCAN_COUNT}
     values = small_marker(FIRST_RUN, lambda key, value: key in FIRST_RUN_KEYS and bool(
-        (value in PLANS or value == "club-ended") if key == "plan" else patterns[key].fullmatch(value)), raw=raw)
+        (value in PLANS or value in ENDINGS) if key == "plan" else patterns[key].fullmatch(value)), raw=raw)
     if any(key in values for key in SCAN_KEYS) and not all(key in values for key in SCAN_KEYS):
         return {}
     if "server" in values and values.get("plan") != "club":
@@ -802,8 +804,8 @@ def first_run_lines(marker, now=None):
     scan = scan_fact(marker, now)
     if "plan" not in marker:
         return [NEW] if scan is None else ["Siteworthy: " + scan + " Ask Figaro about this scan."]
-    if marker["plan"] == "club-ended":
-        line = ENDED
+    if marker["plan"] in ENDINGS:
+        line = ENDINGS[marker["plan"]]
     elif marker["plan"] != "club":
         line = MEMBER % PLANS[marker["plan"]]
     else:
@@ -920,9 +922,9 @@ def start(update=CLAUDE_UPDATE, memory=False):
     file skips their status read. The Hermes note uses `--summary` independently."""
     marker = first_run_marker() if memory else None
     remembered = welcome_memory() if memory else {}
-    ended = marker is not None and marker.get("plan") == "club-ended"
+    ended = ENDINGS.get((marker or {}).get("plan"))
     if ended:
-        print(ENDED)
+        print(ended)
     skip_status = remembered is None or remembered.get("reads") == "no"
     connected, _ = state_lines(update, marker, session_start=memory, skip_status=skip_status)
     if memory:
@@ -949,7 +951,7 @@ def state_lines(update, marker=None, *, session_start=False, skip_status=False):
             print(week_line)
             return False, None
         for line in first_run_lines(marker):
-            if given is None or line != ENDED:
+            if given is None or line not in ENDINGS.values():
                 print(line)
         return False, None
     except Refused as refusal:
@@ -1584,6 +1586,10 @@ def main():
         # work the same without it.
         here = os.path.dirname(os.path.abspath(__file__))
         os.execv(sys.executable, [sys.executable, "-I", os.path.join(here, "membership.py")] + args)
+    if args in (["--server-command"], ["--server-connect"]):
+        # Setting up a Club member's new server is its own module (new_server.py).
+        here = os.path.dirname(os.path.abspath(__file__))
+        os.execv(sys.executable, [sys.executable, "-I", os.path.join(here, "new_server.py")] + args)
     if args[:1] in (["--tools"], ["--tools-remember"]):
         # Which other site tools the AI clients have is its own module
         # (installed_tools.py). It reads client settings, never a connection.

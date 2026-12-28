@@ -220,7 +220,8 @@ codex_all_installed() {
 }
 
 gemini_all_installed() {
-    _out=$(gemini extensions list </dev/null 2>/dev/null) || return 1
+    # Gemini CLI prints this list to stderr.
+    _out=$(gemini extensions list </dev/null 2>&1) || return 1
     printf '%s\n' "$_out" | grep -Eq '(^|[[:space:]:/"'"'"'])siteworthy([[:space:]@"'"'"':,]|$)'
 }
 
@@ -604,7 +605,10 @@ install_gemini() {
     fi
 
     printf 'Gemini CLI:\n'
-    run_cmd gemini extensions install "$GEMINI_REPO_URL" || return 1
+    # Gemini CLI asks two things here: trust this folder, install this extension.
+    # Choosing Gemini CLI answers the second. It runs from / and saves no trusted folder.
+    ( cd / && export GEMINI_CLI_TRUST_WORKSPACE=true && run_cmd gemini extensions install "$GEMINI_REPO_URL" --consent ) ||
+        { INSTALL_FAILED=1; return 1; }
     printf '  Start a new Gemini CLI session to load Siteworthy.\n'
     return 0
 }
