@@ -26,7 +26,7 @@ On explicit console requests, call `console_open` with `{}` if offered; use its 
 
 For inventory, read `inventory_freshness`, then `server_overview`. Check `observed_at`, `stale_sources`, clock, scope and `failures`. Missing, future or regressed times cannot establish freshness. Never combine snapshots. False `*_known`, omitted evidence or failed sources leave facts unknown, even beside zero, false or empty lists. Request only needed detail (`image_list`, `volume_list`, `network_list`, `dokploy_projects`) with `{}`.
 
-`size-limit` means incomplete. Report every incident, then other risks. Never retry. For full overview, ask the operator for `SITEWORTHY_FULL_OVERVIEW=1`.
+`size-limit` is incomplete. Report every incident, then risks. Never retry. For causes, call `incident_get` by `id`. `sections_omitted` are unknown.
 
 ## What’s running here?
 

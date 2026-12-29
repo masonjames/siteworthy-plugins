@@ -1048,7 +1048,8 @@ const tabKept = atom({ plugin: 'siteworthy-console', key: 'tab' } as const, 'ove
 type Loaded = { freshness?: Freshness; overview?: Overview; care?: Care; operation?: Operation; containers?: Containers; dokploy?: DokployProjects }
 // `at`: when the call was made, on the engine clock. A throttled read says which limit held it
 // back (`limit`) and when it could be made (`until`).
-type Read<T> = { data?: T; error: string; throttled?: boolean; limit?: 'budget' | 'spacing'; until?: number; at?: number }
+// `limited`: what an overview over its size limit still sent, for its incidents alone.
+type Read<T> = { data?: T; error: string; limited?: unknown; throttled?: boolean; limit?: 'budget' | 'spacing'; until?: number; at?: number }
 const POLL_MS = 120_000
 const BACKOFF_MAX_MS = 600_000
 // The owner's rule (November 12 and 13, 2026): the ceiling is 36 loads an hour, whatever a load
@@ -1123,6 +1124,7 @@ const state: {
   // Each read's last real outcome: '' when it answered, else why not. A throttled read changes
   // nothing here. With `data`, this is what the desktop cards are drawn from.
   readErrors: Record<ReadTool, string>
+  overviewLimited: unknown
   // A desktop has drawn the pane in this open: overview loads then make every read the cards
   // need, and the hourly ceiling counts them. Reset on close, session start and attach.
   desktop: boolean
@@ -1163,6 +1165,7 @@ const state: {
   tooLarge: new Set(),
   lastWords: new Map(),
   readErrors: noErrors(),
+  overviewLimited: undefined,
   desktop: false,
   readAt: never(),
   heldBack: {},
@@ -1351,7 +1354,8 @@ function readTool<T extends Envelope>($: EngineInterface, tool: ReadTool, draw: 
           const message = result.isError ? plain(member(data as Selection ?? null, 'message'), 200) : ''
           const words = result.isError ? result.content.find(block => block.type === 'text' && 'text' in block && !String(block.text).startsWith('{')) : undefined
           const over = tool === 'server_overview' ? sizeLimitReason(data) : undefined
-          return { error: over ?? some([message || (words && 'text' in words ? plain(String(words.text), 200) : '')], `${tool} did not return its payload`) }
+          if (over) return { error: over, limited: data }
+          return { error: some([message || (words && 'text' in words ? plain(String(words.text), 200) : '')], `${tool} did not return its payload`) }
         }
         try {
           draw(data)
@@ -1518,6 +1522,7 @@ function noteRead(tool: ReadTool, r: Read<Envelope>): void {
   }
   if (r.error === LET_GO) return
   state.readErrors[tool] = r.error
+  if (tool === 'server_overview') state.overviewLimited = r.limited
   delete state.heldBack[tool]
   if (r.data && r.at !== undefined) {
     state.readAt[tool] = r.at
@@ -1605,7 +1610,8 @@ function heldRead(tool: ReadTool, now: number): ReadResult {
   const resumes = until !== undefined && until > now ? `the read limit holds the next read until ${clockTime(until)}` : ''
   if (state.missingTools.has(tool)) return { status: 'failed', reason: `this server does not offer ${tool}` }
   const error = state.readErrors[tool]
-  if (error) return data ? { status: 'failed', reason: some([error, resumes], ''), last: data } : { status: 'failed', reason: some([error, resumes], '') }
+  const limited = tool === 'server_overview' && state.overviewLimited !== undefined ? { limited: state.overviewLimited } : {}
+  if (error) return { status: 'failed', reason: some([error, resumes], ''), ...(data && { last: data }), ...limited }
   if (data) {
     const age = now - state.readAt[tool]
     if (state.rewound[tool] || age < 0) return { status: 'failed', reason: some([`the clock moved back since this was read, at ${clockTime(state.readAt[tool])}`, resumes], ''), last: data }
@@ -1649,6 +1655,7 @@ function clearReader(): void {
   state.contextSelection = undefined
   state.attachContext = false
   state.readErrors = noErrors()
+  state.overviewLimited = undefined
   state.readAt = never()
   state.heldBack = {}
   state.error = { overview: '', care: '', operation: '', receipts: '', context: '', pending: '' }

@@ -341,7 +341,8 @@ def saved_read(name, message, brief=True):
     if isinstance(data, dict) and not result.get("isError"):
         return {"status": "ok", "data": data}
     limited = opening.size_limit_reason(data) if name == "server_overview" else None
-    return {"status": "failed", "reason": limited or f"{name} did not return its payload."}
+    failed = {"status": "failed", "reason": limited or f"{name} did not return its payload."}
+    return dict(failed, limited=data) if limited else failed
 
 
 def local(message, read_page=page):
@@ -586,10 +587,19 @@ def _compact_summary_section(section, list_fields):
     return compacted
 
 
+def _cause(row):
+    """The summary of an urgent incident, bounded as the reader bounds it (compactSREDiagnosis)."""
+    summary = row.get("untrusted_summary")
+    if row.get("severity") not in ("critical", "urgent") or not isinstance(summary, str):
+        return ""
+    return summary if len(summary) <= 160 else summary[:157] + "..."
+
+
 def _compact_diagnosis(data):
     """Drop the coverage gaps, counted, and cut each incident row to its id,
-    severity, confidence, title and stale evidence. Never drop a row: an urgent finding is
-    not traded for room. The console refuses a row without untrusted_summary."""
+    severity, confidence, title and stale evidence, and an urgent one's summary,
+    which names its cause. Never drop a row: an urgent finding is not traded for
+    room. The console refuses a row without untrusted_summary."""
     section = data.get("sre_diagnosis")
     if not isinstance(section, dict):
         return False
@@ -602,7 +612,7 @@ def _compact_diagnosis(data):
         changed = True
     rows = section.get("incidents")
     if isinstance(rows, list):
-        kept = [{**{k: row[k] for k in ("id", "severity", "confidence", "title", "evidence") if k in row}, "untrusted_summary": ""}
+        kept = [{**{k: row[k] for k in ("id", "severity", "confidence", "title", "evidence") if k in row}, "untrusted_summary": _cause(row)}
                 if isinstance(row, dict) else row for row in rows]
         if kept != rows:
             section["incidents"] = kept
@@ -614,11 +624,23 @@ def _compact_diagnosis(data):
 
 def _open_incidents(section):
     """The smallest form of a diagnosis: the id, severity, title and stale
-    evidence of each incident. None when it cannot name every incident the section counts."""
+    evidence of each incident, and the summary of an urgent one. None when it
+    cannot name every incident the section counts."""
     rows = section.get("incidents")
     if not isinstance(rows, list) or section.get("incidents_omitted") or not all(isinstance(row, dict) for row in rows):
         return None
-    return [{k: row[k] for k in ("id", "severity", "title", "evidence") if k in row} for row in rows]
+    return [{**{k: row[k] for k in ("id", "severity", "title", "evidence") if k in row},
+             **({"untrusted_summary": _cause(row)} if _cause(row) else {})} for row in rows]
+
+
+def _blank_causes(additions):
+    """Blank each incident's summary, so that a long cause never costs an incident its row."""
+    section = additions.get("sre_diagnosis")
+    rows = section.get("incidents") if isinstance(section, dict) else additions.get("open_incidents")
+    blanked = [row for row in rows if isinstance(row, dict) and row.get("untrusted_summary")] if isinstance(rows, list) else []
+    for row in blanked:
+        row["untrusted_summary"] = ""
+    return bool(blanked)
 
 
 def limited_overview(message):
@@ -629,7 +651,7 @@ def limited_overview(message):
     block = result["content"][-1]
     result["isError"] = True
     warning = ("Incomplete overview. Report every listed incident first. Other urgent warnings may not fit. "
-               "Ask the operator for the full overview.")
+               "Call incident_get with an incident id for its cause.")
     limited = {"overview_detail": "size-limit", "message": warning}
     result["structuredContent"] = limited
     if data.get("overview_detail") == "size-limit" and isinstance(data.get("message"), str):
@@ -643,7 +665,7 @@ def limited_overview(message):
     # Never split an advisory from its licences. Keep exposed and served
     # counts when the actual findings or paths cannot fit.
     for key, detail in (
-        ("webroot_check", ("served", "unknown", "untrusted_origin")),
+        ("webroot_check", ("served", "unknown", "accepted", "untrusted_origin")),
         ("exposure", ("sites",)),
     ):
         if isinstance(data.get(key), dict):
@@ -676,6 +698,8 @@ def limited_overview(message):
             continue
         limited.update(additions)
         block["text"] = overview_text(limited)
+        if len(frame(message)) > OVERVIEW_LIMIT and _blank_causes(additions):
+            block["text"] = overview_text(limited)
         if len(frame(message)) > OVERVIEW_LIMIT:
             for key in additions:
                 del limited[key]

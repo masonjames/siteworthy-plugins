@@ -8,6 +8,7 @@ console's fixtures and fails when they differ, so change a rule there and here t
 It makes no read and looks at no clock: the proxy hands it the replies, and every age and time is
 the server's. Text from the server is cleaned, cut and escaped before it is shown.
 """
+import copy
 import math
 import re
 import unicodedata
@@ -282,8 +283,11 @@ def checked(name, read):
     reason = (plain(read["reason"], 200) or "The read failed.") if failed else ""
     data = read.get("last", MISSING) if failed else read.get("data")
     if envelope_ok(data) and SHAPES[name](data):
-        return {"state": "read", "value": data, "current": not failed, "reason": reason}
-    return {"state": "unknown", "reason": reason or "The server answered in a shape this console does not know."}
+        made = {"state": "read", "value": data, "current": not failed, "reason": reason}
+    else:
+        made = {"state": "unknown", "reason": reason or "The server answered in a shape this console does not know."}
+    limited = limited_incidents(read.get("limited")) if failed and name == "server_overview" else None
+    return dict(made, limited=limited) if limited else made
 
 
 def collected(v):
@@ -335,8 +339,8 @@ def paired_refusal(f, v, name):
     return True
 
 
-def size_limit_reason(data):
-    """Why an overview over its size limit was not read: it still names its open incidents."""
+def limited_incidents(data):
+    """The open incidents an overview over its size limit still names, and how many it counts, or None."""
     if get(data, "overview_detail") != "size-limit":
         return None
     diagnosis = get(data, "sre_diagnosis")
@@ -344,10 +348,40 @@ def size_limit_reason(data):
     rows = get(diagnosis, "incidents") if absent(rows) else rows
     rows = [i for i in rows if obj(i)] if isinstance(rows, list) else []
     omitted = get(diagnosis, "incidents_omitted")
-    total = len(rows) + (int(omitted) if count(omitted) else 0)
+    return rows, len(rows) + (int(omitted) if count(omitted) else 0)
+
+
+def size_limit_reason(data):
+    """Why an overview over its size limit was not read: it still names its open incidents."""
+    limited = limited_incidents(data)
+    if limited is None:
+        return None
+    rows, total = limited
     named = "; ".join(f"[{plain(get(i, 'severity'), 20)}] {plain(get(i, 'title'), 80)}" for i in rows)
     incidents = f"{counted(total, 'open incident', 'open incidents')}{(', including' if total > len(rows) else '') + ': ' + named if rows else ''}." if total else ""
     return " ".join(filter(None, ("The server overview is over its size limit.", incidents, "Ask Figaro what needs attention.")))
+
+
+FAILED_SEVERITY = re.compile(r"(?:crit(?:ical)?|fail(?:ing|ed)?|fatal|error)", re.I)
+NEEDS_SEVERITY = re.compile(r"(?:urgent|high|med(?:ium)?|warn(?:ing)?|att(?:ention)?|needs-you)", re.I)
+
+
+def severity_tone(severity):
+    return "failed" if FAILED_SEVERITY.fullmatch(severity) else "attention" if NEEDS_SEVERITY.fullmatch(severity) else "neutral"
+
+
+def limited_rows(limited):
+    """Its incidents as rows: one that needs someone has a tone, and an urgent one names its cause when the server sent it."""
+    incidents, total = limited
+    rows = []
+    for i in incidents:
+        severity, cause, evidence = plain(get(i, "severity"), 20), plain(get(i, "untrusted_summary"), 160), get(i, "evidence")
+        stale = {"stale": " (evidence stale)", "partly-stale": " (some evidence stale)"}.get(evidence if is_text(evidence) else "", "")
+        rows.append(row("Open incident", f"[{severity}] {plain(get(i, 'title'), 80)}{': ' + cause if cause else ''}{stale}",
+                        severity_tone(severity)))
+    if total > len(incidents):
+        rows.append(row("More open incidents", str(total - len(incidents)), "attention"))
+    return rows
 
 
 class All:
@@ -844,6 +878,10 @@ def listed_ok(v):
                                        and count(get(x, "status")) for x in v)
 
 
+def accepted_ok(v):
+    return listed_ok(v) and all(is_text(get(x, k)) for x in v for k in ("untrusted_accepted_reason", "accepted_at", "expires_at"))
+
+
 def webroot_ok(w):
     if not is_bool(get(w, "recorded")):
         return False
@@ -853,7 +891,9 @@ def webroot_ok(w):
             and is_bool(get(w, "stale")) and is_bool(get(w, "scan_truncated"))
             and all(count(get(w, k)) for k in ("served_count", "unknown_count", "not_served_count", "not_checked", "scan_unreadable",
                                                "served_omitted", "unknown_omitted"))
-            and listed_ok(get(w, "served")) and listed_ok(get(w, "unknown")))
+            and listed_ok(get(w, "served")) and listed_ok(get(w, "unknown"))
+            and optional(get(w, "accepted_count"), count) and optional(get(w, "accepted_omitted"), count)
+            and optional(get(w, "accepted"), accepted_ok))
 
 
 def finding_ok(f):
@@ -1063,6 +1103,8 @@ def needs_items(everything):
         directory = directory_need(o)
         if directory:
             add("Dokploy projects", directory)
+    if everything["server_overview"]["state"] == "unknown" and "limited" in everything["server_overview"]:
+        items += limited_rows(everything["server_overview"]["limited"])
     if everything["care_status"]["state"] == "read":
         c = everything.value("care_status")
         if c["care_status"]["availability"] != "not_configured":
@@ -1082,10 +1124,25 @@ def needs_items(everything):
     return items
 
 
+def minimum(everything):
+    """Whether the overview was over its size limit but still names an incident that needs someone."""
+    o = everything["server_overview"]
+    return "limited" in o and any(r["tone"] != "neutral" for r in limited_rows(o["limited"]))
+
+
 def needs_card(everything):
+    if minimum(everything):
+        # An earlier overview's items are not mixed with this one's incidents.
+        everything = copy.copy(everything)
+        everything.reads = dict(everything.reads, server_overview={
+            "state": "unknown", "reason": "", "limited": everything["server_overview"]["limited"]})
     items = needs_items(everything)
     tones = [i["tone"] for i in items]
-    n = len(items)
+    n = sum(t != "neutral" for t in tones)
+    if minimum(everything):
+        return card(everything, [name for name in READS if name != "server_overview"], lambda: body(
+            f"At least {n}", "thing needs you" if n == 1 else "things need you", items, worst(tones),
+            note="The full overview did not fit in one reply, so more may need you. Ask Figaro for the cause of each incident."))
 
     def make():
         if everything.partial:
@@ -1216,7 +1273,7 @@ def text(reads, opened):
     needs_made = made["needs"]
     shown = [clip(f"- {r['label']}: {r['value']}") for r in needs_made["rows"][:NEEDS_SHOWN]]
     time = observed(everything, "inventory_freshness" if everything["inventory_freshness"]["state"] == "read" else "server_overview")
-    note = f". {needs_made['note']}" if needs_made["state"] in STATE_WORD or everything.partial else ""
+    note = f". {needs_made['note']}" if needs_made["state"] in STATE_WORD or everything.partial or minimum(everything) else ""
     lead = card_line("Needs you", needs_made, time, note, 480)
     incidents = incidents_line(everything)
     rest = {

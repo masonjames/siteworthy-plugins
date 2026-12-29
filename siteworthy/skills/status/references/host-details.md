@@ -111,6 +111,10 @@ completion never authorizes deployment; never bypass or apply.
   and `incidents`, each with its own time. Name `attention` first. Say "not
   known" for each word in `not_observed`; an empty `attention` never means
   healthy. `declared_by` `registration` or `care-declaration` means in care.
+  `dokploy` alone means an app with a domain in Dokploy that nobody put in care: name
+  it by its domain and `dokploy[].untrusted_name`. When `dokploy_sites` is not `read`,
+  say that sites can be missing. `dokploy_apps_without_domain` counts Dokploy apps in
+  no row: `dokploy_projects` names them.
   `restore.last_reported_at` is a report, not proof. Follow
   `page.next_cursor` until it is absent before you count sites. `site_get`
   takes one `site`. `containers.mapping` `not-declared` means unknown, not
@@ -131,7 +135,8 @@ connection, or use `fleet_overview` (`dokploy_apps` and `non_wp_apps`)
 when asked for a local multi-connection fleet view. For only the names and
 service counts, use `dokploy_projects` with `detail` `brief`. For one site's
 containers, use `container_list` with `site`; `site-containers-not-declared`
-means that they are not known, not that there are none. For a count alone, use
+means that they are not known, not that there are none.
+`site-containers-not-on-this-server` means that a part can run on another server. For a count alone, use
 `group_by`.
 
 - **Dokploy-reported apps (`dokploy_projects`, `fleet_overview.connections[].dokploy_apps`)**:

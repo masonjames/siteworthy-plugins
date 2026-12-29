@@ -20,8 +20,9 @@ export type ReadName = typeof ALL_READS[number];
 export type ReadResult =
   | { status: 'loading' }
   | { status: 'ok'; data: unknown }
-  // The read failed. `last` is an earlier answer to the same read, when there was one.
-  | { status: 'failed'; reason: string; last?: unknown }
+  // The read failed. `last` is an earlier answer to the same read, when there was one. `limited`
+  // is what an overview over its size limit still sent; only its incidents are read.
+  | { status: 'failed'; reason: string; last?: unknown; limited?: unknown }
   // The signed-in person may not make this read. Retrying will not help.
   | { status: 'refused'; reason: string };
 // The Overview's reads are always said; a read no tab has asked for yet may be left out, and is
@@ -260,12 +261,16 @@ export type HostFigures = {
 // site's live origin, never live. `recorded` false carries a fixed `reason`. `outcome` failed means
 // a risky web root file (named only) was sent to anyone; not-passed is never a pass. `stale` is the
 // server's own judgement: older than seven days, from the future, or under a regressed clock. Each
-// list is cut to ten names, the rest counted. A reader older than the check does not send it.
+// list is cut to ten names, the rest counted. `accepted` files are served too, but the operator
+// recorded them as public on purpose (webroot-accept); the reader sends those members only when
+// there is one, and keeps them out of served_count and the outcome. A reader older than the check does not send it.
 export type WebrootListed = { untrusted_path: string; reason: string; why: string; status: number };
+export type WebrootAccepted = WebrootListed & { untrusted_accepted_reason: string; accepted_at: string; expires_at: string };
 export type WebrootCheck = {
   recorded: boolean; reason?: string; untrusted_origin?: string; checked_at?: string; stale?: boolean; outcome?: string;
   served_count?: number; unknown_count?: number; not_served_count?: number; not_checked?: number; scan_truncated?: boolean; scan_unreadable?: number;
   served?: WebrootListed[]; served_omitted?: number; unknown?: WebrootListed[]; unknown_omitted?: number;
+  accepted_count?: number; accepted?: WebrootAccepted[]; accepted_omitted?: number;
 };
 // exposure (internal/mcp/exposure.go): the latest siteworthy exposure show per site, never live:
 // retained plugin, theme and core versions joined with an advisory snapshot the operator imported.
@@ -351,9 +356,10 @@ export type Payloads = {
 export type Checked<T> =
   | { state: 'loading' }
   | { state: 'refused'; reason: string }
-  | { state: 'unknown'; reason: string }
+  // `limited`: the incidents an overview over its size limit still named.
+  | { state: 'unknown'; reason: string; limited?: Limited }
   // `current` is false when the value is an earlier answer kept after a failed read.
-  | { state: 'read'; value: T; current: boolean; reason: string };
+  | { state: 'read'; value: T; current: boolean; reason: string; limited?: Limited };
 // `zone`: the viewer's IANA time zone, for the times a person reads (see `localTime`).
 type CheckedReads = { [K in ReadName]: Checked<Payloads[K]> };
 export type All = CheckedReads & { zone: string; partial: boolean };
@@ -401,11 +407,12 @@ const figuresShape = (h: unknown) => object(h) && bool(h.recorded) && optional(h
   && FIGURE_FIGURES.every(f => optional(h[`${f}_known`], bool) && optional(h[`${f}_failure`], text)) && FIGURE_NUMBERS.every(key => optional(h[key], finite));
 const listedShape = (l: unknown) => object(l) && text(l.untrusted_path) && text(l.reason) && text(l.why) && count(l.status);
 const listShape = (v: unknown) => Array.isArray(v) && v.every(listedShape);
+const acceptedShape = (v: unknown) => listShape(v) && (v as Record<string, unknown>[]).every(l => text(l.untrusted_accepted_reason) && text(l.accepted_at) && text(l.expires_at));
 // A recorded check carries every member; one that is not recorded carries only its reason.
 const webrootShape = (w: unknown) => object(w) && bool(w.recorded) && (w.recorded === false ? text(w.reason)
   : text(w.untrusted_origin) && text(w.checked_at) && bool(w.stale) && text(w.outcome) && bool(w.scan_truncated)
     && ['served_count', 'unknown_count', 'not_served_count', 'not_checked', 'scan_unreadable', 'served_omitted', 'unknown_omitted'].every(key => count(w[key]))
-    && listShape(w.served) && listShape(w.unknown));
+    && listShape(w.served) && listShape(w.unknown) && optional(w.accepted_count, count) && optional(w.accepted_omitted, count) && optional(w.accepted, acceptedShape));
 const noticeShape = (n: unknown) => object(n) && text(n.key) && text(n.notice) && text(n.license) && text(n.license_url);
 const findingShape = (f: unknown) => object(f) && text(f.advisory) && optional(f.cve, text) && text(f.untrusted_title) && text(f.link) && texts(f.notices)
   && text(f.kind) && optional(f.slug, text) && text(f.untrusted_installed_version) && bool(f.active) && text(f.result) && text(f.reason)
@@ -466,17 +473,40 @@ export const SHAPES: { [K in ReadName]: Shape } = {
       && (v.dokploy.projects === undefined || v.dokploy.projects === null || Array.isArray(v.dokploy.projects))
       && optional(v.dokploy_view, d => object(d) && text(d.state))),
 };
-// Why an overview over its size limit was not read. The server marks that answer as an error
-// but keeps its open incidents, so the reason names them; the count comes first in case of a cut.
-export function sizeLimitReason(data: unknown): string | undefined {
+// The open incidents an overview over its size limit still names, and how many it counts. The
+// server marks that answer as an error, so nothing else in it is shown.
+export type Limited = { open: Record<string, unknown>[]; total: number };
+export function limitedIncidents(data: unknown): Limited | undefined {
   if (!object(data) || data.overview_detail !== 'size-limit') return undefined;
   const diagnosis = object(data.sre_diagnosis) ? data.sre_diagnosis : {};
   const rows = data.open_incidents ?? diagnosis.incidents;
   const open = Array.isArray(rows) ? rows.filter(object) : [];
-  const total = open.length + (count(diagnosis.incidents_omitted) ? diagnosis.incidents_omitted : 0);
+  return { open, total: open.length + (count(diagnosis.incidents_omitted) ? diagnosis.incidents_omitted : 0) };
+}
+// Why that overview was not read; the count comes first in case of a cut.
+export function sizeLimitReason(data: unknown): string | undefined {
+  const limited = limitedIncidents(data);
+  if (!limited) return undefined;
+  const { open, total } = limited;
   return ['The server overview is over its size limit.',
     total ? `${counted(total, 'open incident', 'open incidents')}${open.length ? `${total > open.length ? ', including' : ''}: ${open.map(i => `[${plain(i.severity, 20)}] ${plain(i.title, 80)}`).join('; ')}` : ''}.` : '',
     'Ask Figaro what needs attention.'].filter(Boolean).join(' ');
+}
+export function sreSeverityTone(severity: string): Tone {
+  if (/^(?:crit(?:ical)?|fail(?:ing|ed)?|fatal|error)$/i.test(severity)) return 'failed';
+  if (/^(?:urgent|high|med(?:ium)?|warn(?:ing)?|att(?:ention)?|needs-you)$/i.test(severity)) return 'attention';
+  return 'neutral';
+}
+
+// Its incidents as rows: one that needs someone has a tone, and an urgent one names its cause when the server sent it.
+export function limitedRows({ open, total }: Limited): CardRow[] {
+  const stale: Record<string, string> = { stale: ' (evidence stale)', 'partly-stale': ' (some evidence stale)' };
+  const rows = open.map(i => {
+    const cause = plain(i.untrusted_summary, 160);
+    return row('Open incident', `[${plain(i.severity, 20)}] ${plain(i.title, 80)}${cause ? `: ${cause}` : ''}${typeof i.evidence === 'string' ? stale[i.evidence] ?? '' : ''}`,
+      sreSeverityTone(plain(i.severity, 20)));
+  });
+  return total > open.length ? [...rows, row('More open incidents', String(total - open.length), 'attention')] : rows;
 }
 function accept<K extends ReadName>(name: K, data: unknown, stricter?: Shape): Payloads[K] | undefined {
   if (!isEnvelope(data)) return undefined;
@@ -493,7 +523,8 @@ function check<K extends ReadName>(name: K, read: ReadResult | undefined, strict
   }
   const reason = plain(read.reason, 200) || 'The read failed.';
   const value = read.last === undefined ? undefined : accept(name, read.last, stricter);
-  return value ? { state: 'read', value, current: false, reason } : { state: 'unknown', reason };
+  const limited = name === 'server_overview' ? limitedIncidents(read.limited) : undefined;
+  return { ...(value ? { state: 'read', value, current: false, reason } : { state: 'unknown', reason }), ...(limited && { limited }) };
 }
 // Every read, checked. A tab may hold a read to a stricter shape for the members only it reads.
 export function checkAll(reads: Reads, stricter: Partial<Record<ReadName, Shape>> = {}, zone = UTC): All {
@@ -1611,6 +1642,8 @@ function needsItems(all: All): CardRow[] {
     const coverage = hostCoverage(o.value);
     if (coverage.checkDirectory) items.push(row('Dokploy projects', coverage.projects, 'attention'));
   }
+  // An overview over its size limit is not read, but the incidents it names are known.
+  if (o.state === 'unknown' && o.limited) items.push(...limitedRows(o.limited));
   const c = all.care_status;
   if (c.state === 'read' && c.value.care_status.availability !== 'not_configured') {
     const w = careOutcomeWord(c.value);
@@ -1629,9 +1662,19 @@ function needsItems(all: All): CardRow[] {
   return items;
 }
 function needsCard(all: All): Unbadged {
-  const items = needsItems(all);
+  // An overview over its size limit still names incidents. When one needs someone, the card counts
+  // them and what the other reads say, as a minimum, and leaves out an earlier overview's items.
+  const o = all.server_overview;
+  const limited = 'limited' in o && o.limited && limitedRows(o.limited).some(r => r.tone !== 'neutral') ? o.limited : undefined;
+  const items = needsItems(limited ? { ...all, server_overview: { state: 'unknown', reason: '', limited } } : all);
   // Only items that need someone are counted; an item still reading is shown and not counted.
   const count = items.filter(i => i.tone !== 'neutral').length;
+  if (limited) {
+    return { ...card('needs', 'Needs you', FEEDING.filter(name => name !== 'server_overview'), all, () => ({
+      figure: `At least ${count}`, caption: count === 1 ? 'thing needs you' : 'things need you', rows: items, tone: worstTone(items.map(i => i.tone)),
+      note: 'The full overview did not fit in one reply, so more may need you. Ask Figaro for the cause of each incident.',
+    })), reads: FEEDING };
+  }
   const made = card('needs', 'Needs you', FEEDING, all, () => all.partial
     ? {
       figure: count ? String(count) : 'Partial',
@@ -1773,12 +1816,6 @@ function hasSreDiagnosis(all: All): boolean {
   if (all.server_overview.state !== 'read') return false;
   const raw = sreDiagnosisOf(all.server_overview.value);
   return raw !== undefined && raw !== null;
-}
-
-function sreSeverityTone(severity: string): Tone {
-  if (/^(?:crit(?:ical)?|fail(?:ing|ed)?|fatal|error)$/i.test(severity)) return 'failed';
-  if (/^(?:urgent|high|med(?:ium)?|warn(?:ing)?|att(?:ention)?|needs-you)$/i.test(severity)) return 'attention';
-  return 'neutral';
 }
 
 function sreDiagnosisCard(all: All): Unbadged {
@@ -1990,7 +2027,7 @@ const WEBROOT_WHY: Record<string, string> = {
   'no-answer': 'no answer',
   'path-not-requestable': 'the name cannot be asked for safely',
 };
-export const WEBROOT_NEXT = 'Remove each served file, or move it outside the web root, then run siteworthy webroot-check again.';
+export const WEBROOT_NEXT = 'Remove each served file, or move it outside the web root, then run siteworthy webroot-check again. If a file is public on purpose, siteworthy webroot-accept records that.';
 const listedRow = (l: WebrootListed, tone: 'failed' | 'attention') =>
   row(plain(l.untrusted_path, 80) || 'a name', `${plain(l.reason, 60)} · ${WEBROOT_WHY[l.why] ?? plain(l.why, 40)}${l.status ? ` · HTTP ${l.status}` : ''}`, tone);
 // What the Overview's Needs card says about the check, or nothing when it needs no one.
@@ -2013,6 +2050,8 @@ function webrootBody(w: WebrootCheck, zone: string) {
   const rows = [row('Checked', `${localTime(w.checked_at, zone)}${w.stale ? ' · more than 7 days ago or from the future' : ''}`, w.stale ? 'attention' : 'neutral'), ...utcProof('Checked', w.checked_at, zone), row('Site', plain(w.untrusted_origin, 80))];
   rows.push(...(w.served ?? []).map(l => listedRow(l, 'failed')));
   if (w.served_omitted) rows.push(row('More served files', String(w.served_omitted), 'failed'));
+  for (const a of w.accepted ?? []) rows.push(row(plain(a.untrusted_path, 80) || 'a name', `accepted ${localTime(a.accepted_at, zone)} · until ${localTime(a.expires_at, zone)} · ${plain(a.untrusted_accepted_reason, 200)}`));
+  if (w.accepted_omitted) rows.push(row('More accepted files', String(w.accepted_omitted)));
   rows.push(...(w.unknown ?? []).map(l => listedRow(l, 'attention')));
   if (w.unknown_omitted) rows.push(row('More not known', String(w.unknown_omitted), 'attention'));
   if (w.not_checked) rows.push(row('Not asked about', `${w.not_checked} past the check's bound`, 'attention'));
@@ -2024,7 +2063,7 @@ function webrootBody(w: WebrootCheck, zone: string) {
     return { figure: String(w.served_count ?? 0), caption: (w.served_count ?? 0) === 1 ? 'risky file anyone can download' : 'risky files anyone can download', rows, tone: 'failed' as const };
   }
   if (w.outcome === 'not-passed') return { figure: 'Not passed', caption: 'some risky files could not be checked', rows, tone: 'attention' as const };
-  return { figure: 'None', caption: 'risky files served by the live site', rows, tone: w.stale ? 'attention' as const : 'ok' as const };
+  return { figure: 'None', caption: w.accepted_count ? `risky files served, besides ${w.accepted_count} accepted as public` : 'risky files served by the live site', rows, tone: w.stale ? 'attention' as const : 'ok' as const };
 }
 function webrootCard(all: All): Unbadged {
   return card('webroot', 'Files in the web root', ['server_overview'], all, () => {
@@ -3064,7 +3103,7 @@ function sitesParseMember(o: ServerOverview): SitesMember {
   if (m === undefined) return { state: 'absent' };
   if (m === null) return { state: 'null' };
   if (!object(m) || typeof m.available !== 'boolean' || typeof m.complete !== 'boolean'
-    || typeof m.source !== 'string' || typeof m.notice !== 'string' || !Array.isArray(m.sites)
+    || typeof m.source !== 'string' || (m.notice !== undefined && typeof m.notice !== 'string') || !Array.isArray(m.sites)
     || !count(m.sites_omitted)) return { state: 'odd', why: SITES_ODD };
   const reason = typeof m.reason === 'string' ? m.reason : undefined;
   if (!m.available) {
@@ -3173,7 +3212,8 @@ function sitesWebrootSignal(o: ServerOverview): SitesProtectionSignal {
   if (s.state === 'absent') return { value: 'Web root check not known', tone: 'neutral', knownOk: false };
   if (s.state === 'read' && !s.value.recorded) return { value: 'Not recorded yet', tone: 'neutral', knownOk: false };
   if (s.state === 'read' && s.value.recorded && s.value.outcome === 'passed' && !s.value.stale) {
-    return { value: 'No served risky files reported', tone: 'ok', knownOk: true };
+    const accepted = s.value.accepted_count;
+    return { value: accepted ? `No served risky files besides ${accepted} accepted` : 'No served risky files reported', tone: 'ok', knownOk: true };
   }
   return { value: 'Web root check not known', tone: 'neutral', knownOk: false };
 }
