@@ -86,10 +86,18 @@ EOF
 }
 
 print_beta_notice() {
-    printf '\nNote: the free first run is not live yet. Today you need a beta invite or a\n'
-    printf 'Siteworthy server to connect the plugin.\n'
+    printf '\nYou need a beta invite to connect the plugin to an agency server.\n'
     printf '  Request an invite: %s\n' "$INVITE_URL"
     printf '  Connection steps:  %s\n' "$CONNECT_DOCS_URL"
+}
+
+# Only for a computer that has the plugin now.
+print_first_question() {
+    printf '\nNo invite is needed to check a public site. Start a new session and type:\n'
+    printf '  Figaro, check my public site example.com\n'
+    if ! node -e 'process.exit(parseInt(process.versions.node, 10) < 18 ? 1 : 0)' </dev/null >/dev/null 2>&1; then
+        printf 'That check needs Node.js 18 or newer. Get it from https://nodejs.org first.\n'
+    fi
 }
 
 trim() {
@@ -252,7 +260,17 @@ probe_antigravity() {
                     if (key !~ /^"/ || seen[key] == row || token() != ":") exit 1
                     seen[key] = row
                     value = token()
-                    if (value ~ /^[][{}:,]/) exit 1
+                    # agy 1.6.4 lists skills, servers and hooks as arrays of names.
+                    if (value == "[") {
+                        value = token()
+                        if (value != "]") while (1) {
+                            if (value ~ /^[][{}:,]/) exit 1
+                            value = token()
+                            if (value == "]") break
+                            if (value != ",") exit 1
+                            value = token()
+                        }
+                    } else if (value ~ /^[][{}:,]/) exit 1
                     if (key == "\"name\"") name = value
                     if (key == "\"enabled\"") enabled = value
                     sep = token()
@@ -785,6 +803,7 @@ main() {
         fi
         if all_clients_already_installed "$SELECTED_CLIENTS"; then
             printf '\nSiteworthy is already installed for all selected clients. Nothing changed.\n'
+            print_first_question
             print_beta_notice
             exit 0
         fi
@@ -817,6 +836,7 @@ main() {
     else
         if all_clients_already_installed "$READY_CLIENTS"; then
             printf '\nSiteworthy is already installed for all detected ready clients. Nothing changed.\n'
+            print_first_question
             print_beta_notice
             exit 0
         fi
@@ -852,10 +872,12 @@ main() {
         printf '\n'
     fi
 
+    _ready=0
     for _cid in $SELECTED_CLIENTS; do
-        install_client "$_cid" || true
+        if install_client "$_cid"; then _ready=1; fi
     done
 
+    if [ "$_ready" -eq 1 ] && [ "$DRY_RUN" -eq 0 ]; then print_first_question; fi
     print_beta_notice
 
     if [ "$INSTALL_FAILED" -ne 0 ]; then

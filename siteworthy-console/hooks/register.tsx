@@ -13,7 +13,7 @@ import type { ApprovalView, ConsoleTab, ConsoleView } from '../types'
 // drawn from the same page models as the HTML console. core.ts imports the judgement below back
 // from this file. Neither file reads the other's bindings while loading, so the cycle is safe in
 // either load order.
-import { ALL_READS as CARD_READS, containerDetails, type ContainerDetail, type DokployProjects, LOAD_LINE, localTime, pairedServiceImageRefusal, PROOF, SERVICE_IMAGE_REFUSAL, SHAPES, TABS, TAB_READS, askFor, badgeTone, hostCoverage, headlineMark, keepsProofBack, markOf, markSVG, pageFor, rowAsk, rowsShown, serverLabelOf, setApart, type BuiltTab, type Card, type Mark, type Containers, type Page, type ReadResult, type Reads, type Tone } from './core'
+import { ALL_READS as CARD_READS, containerDetails, type ContainerDetail, type DokployProjects, LOAD_LINE, localTime, pairedServiceImageRefusal, PROOF, SERVICE_IMAGE_REFUSAL, SHAPES, sizeLimitReason, TABS, TAB_READS, askFor, badgeTone, hostCoverage, headlineMark, keepsProofBack, markOf, markSVG, pageFor, rowAsk, rowsShown, serverLabelOf, setApart, type BuiltTab, type Card, type Mark, type Containers, type Page, type ReadResult, type Reads, type Tone } from './core'
 
 const PLUGIN = 'siteworthy-console'
 const PANE_ID = 'siteworthy'
@@ -71,6 +71,8 @@ export function atLeast(version: string | undefined, minimum: string): boolean {
 export const READS = ['inventory_freshness', 'server_overview', 'care_status', 'selected_operation', 'container_list', 'dokploy_projects'] as const
 type ReadTool = (typeof READS)[number]
 export const OWN_READS = new Set(READS.map(tool => PREFIX + tool))
+// With no server set up, the plugin's proxy offers only this tool, whose answer says why (#1410).
+const OPEN_TOOL = 'console_open'
 // Every read the core's page model names must be one this console may make: a read added to the
 // core does not compile here until READS names it (and HELD and DRAW below say how to keep it).
 // A function, not a constant: this file and core.ts import each other, and whichever loads
@@ -102,13 +104,14 @@ export type Overview = Envelope & {
   counts?: { containers: number; images: number; volumes: number; networks: number; projects: number }
   receipt_log?: ReceiptLog | null
 }
-export type Expectation = { kind: string; within_seconds: number; state: string; receipt_sequence?: number; receipt_id?: string; observed_completed_at?: string; age_seconds?: number | null }
+export type Expectation = { kind: string; within_seconds: number; state: string; scope?: string; receipt_sequence?: number; receipt_id?: string; observed_completed_at?: string; age_seconds?: number | null }
 export type CareSourceReference = { request_pin?: string; checker_key?: string; receipt_id: string; log?: string; run?: string }
 export type CareSource = { kind: 'native-cycle' | 'receipt-log'; availability: string; reason: string; coverage: string; references?: CareSourceReference[] }
 export type CareSummary = { source?: CareSource | null; next_action?: string; caller_asserted_installation: string; caller_asserted_site: string; evaluated_at: string; expectations: Expectation[]; notice: string }
 export type ReceiptLog = { version: string; availability: string; count: number; head?: string; notice: string }
 export type CareState = { availability: string; evaluated_at?: string; expectations: number; fresh_success: number; log_availability?: string }
 export type Care = Envelope & {
+  recovery_proof?: unknown
   care_status: CareState
   care_expectations: CareSummary | null
   receipt_log: ReceiptLog | null
@@ -1068,6 +1071,8 @@ const REFOCUS_MS = 30_000
 const state: {
   data: Loaded
   readerLabel?: string | null
+  // Set while the plugin says this computer has no server to read.
+  unconnected?: Unconnected
   overviewErrors: { freshness: string; overview: string }
   limit: Record<ConsoleView, string>
   error: Record<ConsoleView, string>
@@ -1213,6 +1218,35 @@ export function payload(result: McpToolResult): unknown {
 // can find no tool yet: retry that case with backoff. A refusal will not fix itself.
 const RETRY_DELAYS_MS = [0, 500, 1000, 2000, 4000]
 const NOT_CONNECTED = 'no connected MCP tool'
+// Why this computer has no server to read, in the proxy's words, and what the pane says for each.
+const UNCONNECTED = {
+  none: { words: 'no server connected yet', title: 'No server is connected yet', next: 'To see care, changes and receipts for your own server here, connect it with an invite. Ask:', ask: 'Figaro, how do I connect my server?' },
+  waiting: { words: 'access not confirmed yet', title: 'Access to your server is not confirmed yet', next: 'Check with the server owner before trying again. Then ask:', ask: 'Figaro, check my server connection' },
+} as const
+type Unconnected = keyof typeof UNCONNECTED
+const unconnectedLines = (why: Unconnected): string[] => [
+  UNCONNECTED[why].title,
+  'You can check a public site now, for free. Ask:', '  Figaro, check my public site example.com',
+  UNCONNECTED[why].next, `  ${UNCONNECTED[why].ask}`,
+  'This pane reads only. It changes nothing.',
+]
+// Asked only after a read found no tool: a server still connecting has no console_open either.
+// It asks for the connection alone, because a plain open may also fetch the linked week.
+// A siteworthy plugin older than 0.29.0 refuses that argument, so a refusal is asked again without it.
+async function whyUnconnected($: EngineInterface): Promise<Unconnected | undefined> {
+  for (const input of [{ connection_only: true }, {}]) {
+    try {
+      const result = await $.mcp.call(SERVER, OPEN_TOOL, input)
+      const why = member(result.structuredContent as Selection ?? null, 'connection')
+      if (why === 'none' || why === 'waiting') return why
+      if (why || !result.isError) return undefined
+    } catch (refusal) {
+      if (cause(refusal).includes(NOT_CONNECTED)) return undefined
+    }
+  }
+  return undefined
+}
+const status = (f: Freshness | undefined, error: string, throttled = false) => state.unconnected ? `Siteworthy: ${UNCONNECTED[state.unconnected].words}` : statusLine(f, error, throttled)
 const LET_GO = 'the read was let go: the pane opened or closed while it waited'
 
 const clockTime = (ms: number) => localWhen(new Date(ms).toISOString())
@@ -1310,7 +1344,15 @@ function readTool<T extends Envelope>($: EngineInterface, tool: ReadTool, draw: 
           return { error: text }
         }
         if (data && typeof data === 'object' && 'evidence_scope' in data) return { error: 'Selected-site evidence is not supported by this console; use Yard.' }
-        if (result.isError || !isEnvelope(data)) return { error: `${tool} did not return its payload` }
+        if (state.generation === scope) state.unconnected = undefined
+        if (result.isError || !isEnvelope(data)) {
+          // The proxy says in one sentence why it could not read; that sentence is the next step.
+          // The reader puts its own in the payload, and its text block is that payload as JSON.
+          const message = result.isError ? plain(member(data as Selection ?? null, 'message'), 200) : ''
+          const words = result.isError ? result.content.find(block => block.type === 'text' && 'text' in block && !String(block.text).startsWith('{')) : undefined
+          const over = tool === 'server_overview' ? sizeLimitReason(data) : undefined
+          return { error: over ?? some([message || (words && 'text' in words ? plain(String(words.text), 200) : '')], `${tool} did not return its payload`) }
+        }
         try {
           draw(data)
         } catch {
@@ -1327,6 +1369,10 @@ function readTool<T extends Envelope>($: EngineInterface, tool: ReadTool, draw: 
           if (mine >= 0) state.reads.splice(mine, 1)
           if (tool !== 'inventory_freshness' && state.careReadAt[tool] === now) state.careReadAt[tool] = careBefore
           if (state.calledAt[tool] === now) state.calledAt[tool] = calledBefore
+          const why = await whyUnconnected($)
+          if (state.generation !== scope) return { error: LET_GO }
+          state.unconnected = why
+          if (why) return { error: UNCONNECTED[why].words }
           continue
         }
         if (mayStop(tool) && tooLargeResult(cause(refusal))) {
@@ -1610,6 +1656,7 @@ function clearReader(): void {
   state.overviewErrors = { freshness: '', overview: '' }
   state.lastWords.clear()
   state.readerLabel = undefined
+  state.unconnected = undefined
   state.nameView = undefined
   state.showProof = false
   state.askNotice = ''
@@ -1639,7 +1686,7 @@ async function load($: EngineInterface, which: ConsoleView = state.current, quie
         toastOnChange($, 'clock', f.data.reader_clock_status, `Siteworthy: reader clock ${plain(f.data.reader_clock_status, 24)}`)
       }
       if (!f.throttled) state.overviewErrors.freshness = f.error
-      $.ui.status(statusLine(state.data.freshness, state.overviewErrors.freshness, f.throttled))
+      $.ui.status(status(state.data.freshness, state.overviewErrors.freshness, f.throttled))
     }
     // On a desktop tab that does not show the server overview, it is not read.
     let o: Read<Overview> | undefined
@@ -1870,7 +1917,7 @@ export const register: Register = (on, options: PluginOptions) => {
     if (!f.throttled) state.overviewErrors.freshness = f.error
     // Before any pane opens, the status line also says how to open one: a client's command menu
     // can list the plugin's skills first (Mason, Nov 28, Claude desktop).
-    $.ui.status(`${statusLine(state.data.freshness, state.overviewErrors.freshness, f.throttled)}${state.isOpen ? '' : OPEN_HINT}`)
+    $.ui.status(`${status(state.data.freshness, state.overviewErrors.freshness, f.throttled)}${state.isOpen ? '' : OPEN_HINT}`)
     return result
   })
 
@@ -1890,6 +1937,7 @@ export const register: Register = (on, options: PluginOptions) => {
       startPolling($, await clockNow($))
     }
     await show($, which)
+    if (state.unconnected) return { text: `Siteworthy console opened · ${UNCONNECTED[state.unconnected].words}` }
     const missing = [...state.missingTools]
     const withheld = (['care', 'context', 'operation', 'receipts', 'pending'] as const).filter(hidden)
     const note = fallback() ? ` · this server does not advertise ${missing.join(', ')}: ${withheld.length ? `the ${withheld.join(' and ')} ${withheld.length > 1 ? 'views are' : 'view is'} not offered` : 'what it would show is not known'}` : ''
@@ -1944,9 +1992,10 @@ export const register: Register = (on, options: PluginOptions) => {
     // through unchanged (a deny stays a deny, an ask stays an ask).
     if (next.origin?.plugin !== PLUGIN) return next(e)
     const input = e.input
-    const empty = typeof input === 'object' && input !== null && !Array.isArray(input) && Object.keys(input).filter(key => key !== '_meta').length === 0
-    if (!OWN_READS.has(e.tool) || !empty) return { decision: 'deny', reason: `${PLUGIN} may only read ${READS.join(', ')} with no arguments` }
-    const verdict = await next({ ...e, input: {} })
+    const keys = typeof input === 'object' && input !== null && !Array.isArray(input) ? Object.keys(input).filter(key => key !== '_meta') : undefined
+    const asksConnection = e.tool === PREFIX + OPEN_TOOL && keys?.length === 1 && (input as { connection_only?: unknown }).connection_only === true
+    if (!asksConnection && !((OWN_READS.has(e.tool) || e.tool === PREFIX + OPEN_TOOL) && keys?.length === 0)) return { decision: 'deny', reason: `${PLUGIN} may only read ${READS.join(', ')} with no arguments` }
+    const verdict = await next({ ...e, input: asksConnection ? { connection_only: true } : {} })
     return verdict.decision === 'ask' ? { decision: 'allow' } : verdict
   }).catch(($, e, next) => (next.called ? next(e) : { decision: 'deny' as const, reason: `${PLUGIN} could not check the call` }))
 
@@ -1973,6 +2022,16 @@ export const register: Register = (on, options: PluginOptions) => {
     // On desktop the Overview view is the console core's tabs, drawn as cards. The first desktop
     // drawing of an open starts the reads the tab in view needs beyond the overview view's own;
     // later overview loads make them.
+    if (state.unconnected) return (
+      <Box flexDirection="column">
+        {unconnectedLines(state.unconnected).map((line, i) => <Text {...(i ? {} : { bold: true })} wrap="wrap">{line}</Text>)}
+        <Text> </Text>
+        <Box gap={2}>
+          <Button key="refresh" hotkey="r" plain label="check again" onPress={() => void reload($)} />
+          <Button key="close" hotkey="q" plain label="close" onPress={() => void safely(closePane($))} />
+        </Box>
+      </Box>
+    )
     const cards = e.surface === 'desktop' && state.current === 'overview'
     if (cards) {
       state.desktop = true

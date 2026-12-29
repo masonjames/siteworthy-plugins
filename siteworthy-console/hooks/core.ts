@@ -466,6 +466,18 @@ export const SHAPES: { [K in ReadName]: Shape } = {
       && (v.dokploy.projects === undefined || v.dokploy.projects === null || Array.isArray(v.dokploy.projects))
       && optional(v.dokploy_view, d => object(d) && text(d.state))),
 };
+// Why an overview over its size limit was not read. The server marks that answer as an error
+// but keeps its open incidents, so the reason names them; the count comes first in case of a cut.
+export function sizeLimitReason(data: unknown): string | undefined {
+  if (!object(data) || data.overview_detail !== 'size-limit') return undefined;
+  const diagnosis = object(data.sre_diagnosis) ? data.sre_diagnosis : {};
+  const rows = data.open_incidents ?? diagnosis.incidents;
+  const open = Array.isArray(rows) ? rows.filter(object) : [];
+  const total = open.length + (count(diagnosis.incidents_omitted) ? diagnosis.incidents_omitted : 0);
+  return ['The server overview is over its size limit.',
+    total ? `${counted(total, 'open incident', 'open incidents')}${open.length ? `${total > open.length ? ', including' : ''}: ${open.map(i => `[${plain(i.severity, 20)}] ${plain(i.title, 80)}`).join('; ')}` : ''}.` : '',
+    'Ask Figaro what needs attention.'].filter(Boolean).join(' ');
+}
 function accept<K extends ReadName>(name: K, data: unknown, stricter?: Shape): Payloads[K] | undefined {
   if (!isEnvelope(data)) return undefined;
   const v = data as Envelope & Record<string, unknown>;
@@ -548,14 +560,14 @@ export function snapshotTime(v: unknown): v is string {
 
 // A new selection or scope is not evidence of absence. Keep the exception
 // closed over the fields these readers return, without inspecting raw notices.
-const BASE_FIELDS = ['observed_at', 'reader_clock_status', 'notice', 'failures', 'failures_omitted'];
+const BASE_FIELDS = ['observed_at', 'reader_clock_status', 'notice', 'failures', 'failures_omitted', 'stale_sources', 'oldest_source'];
 const hasOnly = (v: object, fields: string[]) => Object.keys(v).every(key => fields.includes(key));
 
 // Both arguments must be current, shape-checked answers. The time and age come from
 // the reader, never the display's clock. The reader writes UTC RFC3339Nano.
 export function pairedServiceImageRefusal(f: Freshness, v: Envelope, name: ReadName): boolean {
   if (!serviceImageRefused(f) || !serviceImageRefused(v) || f.stale !== false
-    || !hasOnly(f, [...BASE_FIELDS, 'age_seconds', 'stale'])
+    || !hasOnly(f, [...BASE_FIELDS, 'age_seconds', 'stale', 'sources'])
     || !Number.isFinite(f.age_seconds) || f.age_seconds < 0 || f.age_seconds > 86400
     || f.observed_at !== v.observed_at || !snapshotTime(f.observed_at)) return false;
   const data = v as Envelope & Record<string, unknown>;
@@ -734,6 +746,43 @@ export const TONE: Record<Word, Tone> = {
 export const needs = (w: Word) => TONE[w] === 'attention' || TONE[w] === 'failed';
 export const worstTone = (tones: Tone[]): Tone => tones.includes('failed') ? 'failed' : tones.includes('attention') ? 'attention' : tones.includes('ok') ? 'ok' : 'neutral';
 export const row = (label: string, value: string, tone: Tone = 'neutral'): CardRow => ({ label, value, tone });
+// A row that dates figures from an old source. A fresh one, or one that does not say, gets none.
+export function staleSource(label: string, o: ServerOverview, key: 'wp_fleet' | 'stack_updates', zone: string): CardRow[] {
+  const member = (o as unknown as Record<string, unknown>)[key];
+  if (!object(member) || (member.stale !== true && member.snapshot_stale !== true)) return [];
+  const at = typeof member.observed_at === 'string' && whenZ(member.observed_at) !== 'unknown time' ? localTime(member.observed_at, zone) : 'at an unknown time';
+  return [row(label, `Stale. Observed ${at}; these figures can be out of date`, 'attention')];
+}
+// A care check is about the declared site unless the reader says it covers the server copy.
+export const scopedCheck = (label: string, e: { scope?: string }): string =>
+  e.scope === 'server-copy' ? `${label} (server copy, not a site)` : label;
+
+// The server's one answer to "is recovery proven?" (internal/mcp/recovery_proof.go), in the same
+// fixed words the server and the start line use. No card works recovery out again beside it. A
+// server that sends none is an older one: undefined. An answer that cannot be read is not known.
+const SERVER_RESTORE: Record<string, readonly [string, Tone]> = {
+  verified: ['proven', 'ok'], stale: ['proof too old', 'attention'], failed: ['check failed', 'failed'],
+  unproven: ['not proven', 'attention'], unknown: ['not known', 'attention'],
+};
+export function recoveryAnswer(proof: unknown): Pick<Body, 'figure' | 'caption' | 'rows' | 'tone'> | undefined {
+  if (proof === undefined) return undefined;
+  const unread = { figure: 'Not known', caption: 'the recovery answer could not be read', rows: [], tone: 'attention' as Tone };
+  if (!object(proof) || !object(proof.sites) || typeof proof.sites.known !== 'boolean') return unread;
+  const { known, total, proven, stale = 0, failed = 0 } = proof.sites;
+  if (!count(total) || !count(proven) || !count(stale) || !count(failed) || proven + stale + failed > total) return unread;
+  const rows: CardRow[] = [];
+  let caption = '';
+  if (proof.server !== undefined) {
+    const server = object(proof.server) && typeof proof.server.state === 'string' && Object.hasOwn(SERVER_RESTORE, proof.server.state)
+      ? SERVER_RESTORE[proof.server.state] : undefined;
+    if (!server) return unread;
+    rows.push(row('Server restore', server[0], server[1]));
+    caption = `server restore ${server[0]}; `;
+  }
+  const sites = known ? `${proven} of ${total} site restores proven${stale ? `, ${stale} too old` : ''}${failed ? `, ${failed} failed` : ''}` : 'site restores not known';
+  rows.push(row('Site restores', known ? sites.replace(' site restores', '') : 'not known', failed ? 'failed' : known && proven === total ? 'ok' : 'attention'));
+  return { figure: known ? `${proven} of ${total}` : 'Not known', caption: caption + sites, rows, tone: worstTone(rows.map(r => r.tone)) };
+}
 // A row that is proof, not meaning (model.ts, CardRow). Neutral by construction: a row that warns is never kept back.
 export const proof = (label: string, value: string): CardRow => ({ label, value, tone: 'neutral', proof: true });
 // What no page shows, in one sentence (Page.limits). The snapshot's age is in the header's scope line.
@@ -1253,10 +1302,12 @@ function recoveryCheckWord(c: Care, e: Expectation): Word {
 function recoveryCheckRow(c: Care, e: Expectation, w: Word): CardRow {
   const age = c.reader_clock_status !== 'ok' ? `age not established (reader clock ${plain(c.reader_clock_status, 24)})`
     : finite(e.age_seconds) && (e.age_seconds as number) >= 0 ? `${humanAge(e.age_seconds as number)} ago` : 'age not recorded';
-  return row('Care run recovery check', `${w}, from the care run, ${age}; window ${humanAge(e.within_seconds)}`, TONE[w]);
+  return row(scopedCheck('Care run recovery check', e), `${w}, from the care run, ${age}; window ${humanAge(e.within_seconds)}`, TONE[w]);
 }
 
-// A restore is proven by a selected recovery run or by the care run's own recovery check. A
+// The server's own recovery answer, when it sends one, gives the figure and the words; the runs and
+// checks behind it are listed under it. An older server sends none, and then:
+// a restore is proven by a selected recovery run or by the care run's own recovery check. A
 // selected run, when there is one, gives the figure and is named as such; the care run's check is
 // still shown beside it in its own word, and never hidden. A care read that was refused or is not
 // known (failed, malformed or incomplete) does not blank the card when the selected operation can
@@ -1271,7 +1322,8 @@ function restoresCard(all: All): Unbadged {
   const noneSelected = op.state === 'read' && op.value.local_recovery === null && op.value.supplied_signed_recovery === null;
   const built = card('restores', 'Restores proven', careLost && !noneSelected ? ['selected_operation'] : RESTORE_READS, all, () => {
     const o = value(all, 'selected_operation');
-    if (all.partial) return noEvidence('Unverified', '', 'No restore test is selected and no care plan checks recovery.',
+    const answer = careLost || care.state !== 'read' ? undefined : recoveryAnswer(care.value.recovery_proof);
+    if (all.partial && !answer) return noEvidence('Unverified', '', 'No restore test is selected and no care plan checks recovery.',
       'Review restore proof', 'What would count as evidence of a successful restore?');
     const made = (['local_recovery', 'supplied_signed_recovery'] as const).filter(key => o[key] !== null);
     // A lost care read reaches here only with a recovery run selected: its row says what is
@@ -1280,6 +1332,10 @@ function restoresCard(all: All): Unbadged {
     const checks = c ? (c.care_expectations?.expectations ?? []).filter(e => e.kind === 'recovery-check').map(e => ({ e, w: recoveryCheckWord(c, e) })) : [];
     const checkRows = c ? checks.map(({ e, w }) => recoveryCheckRow(c, e, w)) : [row('Care run recovery check', care.state === 'refused' ? 'not allowed' : 'not known', TONE.unknown)];
     const checkWords: Word[] = c ? checks.map(x => x.w) : ['unknown'];
+    if (answer) {
+      return { ...answer, rows: [...answer.rows, ...made.map(key => selectionRow(key, o[key])), ...checkRows],
+        tone: worstTone([answer.tone, ...[...made.map(key => selectionWord(key, o[key])), ...checkWords].map(w => TONE[w])]) };
+    }
     if (!made.length && !checks.length) return { figure: 'None', caption: 'selected', rows: [], tone: 'neutral', empty: 'No restore test is selected on this server, and the care run has no recovery check. A proven restore appears here after a recovery check passes in the care run, or a recovery run is saved and selected.' };
     if (made.length) {
       const words = made.map(key => selectionWord(key, o[key]));
@@ -1602,6 +1658,7 @@ type SreIncident = {
   severity: string;
   confidence: string;
   title: string;
+  evidence: string;
   summary: string;
   actionKind: string;
   nextStep: string;
@@ -1642,8 +1699,19 @@ function sreConfidenceText(v: unknown): string | undefined {
   return undefined;
 }
 
+// An overview at its size limit sends only each incident's id, severity and title.
+function sreDiagnosisOf(o: ServerOverview): unknown {
+  const { sre_diagnosis: full, open_incidents: open } = o as { sre_diagnosis?: unknown; open_incidents?: unknown };
+  if ((full !== undefined && full !== null) || open === undefined) return full;
+  return {
+    version: 'sre-diagnosis-v1', overall_status: 'needs-you',
+    headline: 'Shortened to fit. Ask Figaro for the full incident list.',
+    incidents: Array.isArray(open) ? open.map(i => object(i) ? { confidence: '', untrusted_summary: '', ...i } : i) : open,
+  };
+}
+
 function sreDiagnosisParse(o: ServerOverview): SreDiagnosisParsed {
-  const raw: unknown = (o as { sre_diagnosis?: unknown }).sre_diagnosis;
+  const raw = sreDiagnosisOf(o);
   if (raw === undefined || raw === null) return { state: 'absent' };
   if (!object(raw)) return { state: 'odd' };
   if (raw.version !== 'sre-diagnosis-v1') return { state: 'odd' };
@@ -1663,6 +1731,7 @@ function sreDiagnosisParse(o: ServerOverview): SreDiagnosisParsed {
       return { state: 'odd' };
     }
     if (item.action_kind !== undefined && typeof item.action_kind !== 'string') return { state: 'odd' };
+    if (item.evidence !== undefined && typeof item.evidence !== 'string') return { state: 'odd' };
     if (item.next_step !== undefined && typeof item.next_step !== 'string') return { state: 'odd' };
     const conf = sreConfidenceText(item.confidence);
     if (conf === undefined) return { state: 'odd' };
@@ -1671,6 +1740,7 @@ function sreDiagnosisParse(o: ServerOverview): SreDiagnosisParsed {
       severity: plain(item.severity, 20),
       confidence: conf,
       title: plain(item.title, 80),
+      evidence: item.evidence === 'stale' ? 'evidence stale' : item.evidence === 'partly-stale' ? 'some evidence stale' : '',
       summary: plain(item.untrusted_summary, 180),
       actionKind: plain(item.action_kind, 32),
       nextStep: plain(item.next_step, 140),
@@ -1701,13 +1771,13 @@ function sreDiagnosisParse(o: ServerOverview): SreDiagnosisParsed {
 
 function hasSreDiagnosis(all: All): boolean {
   if (all.server_overview.state !== 'read') return false;
-  const raw: unknown = (all.server_overview.value as { sre_diagnosis?: unknown }).sre_diagnosis;
+  const raw = sreDiagnosisOf(all.server_overview.value);
   return raw !== undefined && raw !== null;
 }
 
 function sreSeverityTone(severity: string): Tone {
   if (/^(?:crit(?:ical)?|fail(?:ing|ed)?|fatal|error)$/i.test(severity)) return 'failed';
-  if (/^(?:high|med(?:ium)?|warn(?:ing)?|att(?:ention)?|needs-you)$/i.test(severity)) return 'attention';
+  if (/^(?:urgent|high|med(?:ium)?|warn(?:ing)?|att(?:ention)?|needs-you)$/i.test(severity)) return 'attention';
   return 'neutral';
 }
 
@@ -1733,7 +1803,7 @@ function sreDiagnosisCard(all: All): Unbadged {
 
     const maxIncidents = 5;
     for (const [idx, inc] of parsed.incidents.slice(0, maxIncidents).entries()) {
-      const meta = [inc.severity, inc.confidence].filter(Boolean).join(' · ');
+      const meta = [inc.severity, inc.confidence, inc.evidence].filter(Boolean).join(' · ');
       const detail = [
         inc.title,
         meta ? `[${meta}]` : '',
@@ -2863,6 +2933,7 @@ function stackUpdatesCard(all: All): Unbadged {
 
     // 2. 72h Cooldown & Rolling-Ring Queue (v0.24+ stack_updates when enrolled).
     if (parsed.state === 'read') {
+      rows.push(...staleSource('Stack update record', ov, 'stack_updates', all.zone));
       const ringText = parsed.ringLine || 'Ring not reported';
       const fastTrackCount = parsed.queue.filter(q => q.fastTrack).length;
       const cooldownCount = parsed.queue.length - fastTrackCount;
@@ -3239,7 +3310,8 @@ function wpHasRestoreProof(all: All): boolean {
     return false;
   }
   const expectations = c.care_expectations?.expectations ?? [];
-  return expectations.some(e => e.kind === 'recovery-check' && word(e.state) === 'ok');
+  // A restore of the server copy never proves a site.
+  return expectations.some(e => e.kind === 'recovery-check' && e.scope !== 'server-copy' && word(e.state) === 'ok');
 }
 
 const wpReprintRow = (all: All) => wpHasRestoreProof(all)
@@ -3370,7 +3442,7 @@ function wpFleetCard(all: All): Unbadged {
     const detected = detectWordPressStacks(list.containers);
 
     if (parsed.state === 'read' && parsed.sites.length > 0) {
-      const rows: CardRow[] = [];
+      const rows: CardRow[] = staleSource('Fleet snapshot', o, 'wp_fleet', all.zone);
       if (parsed.securityTotal > 0 || parsed.routineTotal > 0 || parsed.cooldownSummary) {
         const updateSummary = [
           parsed.securityTotal ? `${parsed.securityTotal} security` : '0 security',
@@ -3743,7 +3815,8 @@ function recoveryRestoreProofCard(all: All): Unbadged {
   const noneSelected = op.state === 'read' && op.value.local_recovery === null && op.value.supplied_signed_recovery === null;
   const built = card('restore-proof', 'Restore proof', careLost && !noneSelected ? ['selected_operation'] : RECOVERY_PROOF_READS, all, () => {
     const o: Operation = value(all, 'selected_operation');
-    if (all.partial) {
+    const answer = careLost || care.state !== 'read' ? undefined : recoveryAnswer(care.value.recovery_proof);
+    if (all.partial && !answer) {
       return noEvidence('Unproven', '', 'Backups alone do not prove recovery. No restore test is selected and no care plan checks recovery yet.',
         'Plan restore test', 'What would count as a proven restore test on this server?');
     }
@@ -3751,11 +3824,11 @@ function recoveryRestoreProofCard(all: All): Unbadged {
     const c = careLost ? undefined : value(all, 'care_status');
     const checks = c ? (c.care_expectations?.expectations ?? []).filter(e => e.kind === 'recovery-check').map(e => ({ e, w: recoveryExpectationWord(c, e) })) : [];
     const checkRows: CardRow[] = c
-      ? checks.map(({ e, w }) => row('Care recovery check', `${w} · ${recoveryAgeText(c, e)} · target ${humanAge(e.within_seconds)}`, TONE[w]))
+      ? checks.map(({ e, w }) => row(scopedCheck('Care recovery check', e), `${w} · ${recoveryAgeText(c, e)} · target ${humanAge(e.within_seconds)}`, TONE[w]))
       : [row('Care recovery check', care.state === 'refused' ? 'not allowed' : 'not known', TONE.unknown)];
     const checkWords: Word[] = c ? checks.map(x => x.w) : ['unknown'];
 
-    if (!made.length && !checks.length) {
+    if (!answer && !made.length && !checks.length) {
       return {
         figure: 'Unproven',
         caption: 'no restore proof selected',
@@ -3795,10 +3868,10 @@ function recoveryRestoreProofCard(all: All): Unbadged {
           ? 'no care-run recovery proof fresh'
           : 'care-run recovery proof needs attention');
     return {
-      figure: `${passed} of ${total}`,
-      caption,
-      rows: [...selectionRows, ...checkRows],
-      tone,
+      figure: answer?.figure ?? `${passed} of ${total}`,
+      caption: answer?.caption ?? caption,
+      rows: [...(answer?.rows ?? []), ...selectionRows, ...checkRows],
+      tone: worstTone([tone, answer?.tone ?? 'neutral']),
       question: {
         label: 'Review restore proof',
         question: 'When was recovery last proven on this server, and what needs to happen before any risky update?',

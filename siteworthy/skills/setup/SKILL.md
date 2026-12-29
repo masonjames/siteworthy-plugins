@@ -12,7 +12,22 @@ Aim for 100–150 words in routine replies. Exclude commands, verbatim reports
 and required notices. Expand as needed. Voice changes how a fact is said,
 never whether it is said.
 
+## Put a first Club site in care
+
+On a confirmed Club gate, the member runs one command in their own terminal
+and repeats it until it says the site is in care:
+`sh <plugin root>/bin/siteworthy-gate care <site> --export <private directory> --url https://<host>`.
+It prepares each request, asks for a yes and an approval key, and shows a receipt.
+Never run it yourself. After that first start, `change_options` shows the next
+step and `change_send` can ask for it in chat. Advise a test address first. The current site keeps
+running until its DNS changes. Later changes on that site are not in the copy.
+Two parts are theirs: the DNS record, and `--backup-store` in a terminal on the
+server. Ask only for the step name and the reason if it stops. With `--status`
+it only reads. A site is in care only after a backup and a restore test pass.
+
 ## Set up a Club backup
+
+`siteworthy-gate care` covers steps 2 and 3. Use these steps without a Club gate.
 
 Guide one step at a time in the member's terminal. Request only outcomes,
 times or receipt IDs. Backup and restore require no subscription. Never accept,
@@ -45,7 +60,12 @@ refusal or replace existing settings to make an error disappear.
 **Console.** On request use `console_open` with `{}` if offered. The
 app makes its own reads, separate from the one-minute chat reuse rule.
 Never duplicate them. In Claude Code use `/siteworthy` if installed.
-Otherwise answer in text. Label samples as fictional. Stop on refusal.
+Otherwise answer from its text. Label samples as fictional. Stop on refusal.
+
+**Commands.** `sh <plugin root>/bin/siteworthy-mcp --help` lists every command
+and marks the ones that contact the server. It contacts nothing itself. Take a
+command from it; never guess one. `--call <tool>` is the same read as the MCP
+tool, so the same consent applies. Use the tool when the session has it.
 
 **Selection.** One session uses one reader. Selection grants no access.
 If a switch is requested, have the member run
@@ -80,6 +100,12 @@ does not prove compatibility.
   operator. Exit 255 alone cannot distinguish them. For timeouts check
   reachability. For tool or protocol mismatch check compatible versions.
   Never request raw logs or retry a refusal.
+- “Reader key stops working on” or “end date … has passed” means the key
+  needs renewal. An ended key is not a network fault. For a Club server or
+  the read-only reader on an existing server run
+  `sh <plugin root>/bin/siteworthy-mcp --server-command` on this computer.
+  Give the command it prints unchanged. The owner runs it on the server as
+  root. It needs no Club sign-in and no new reader line. Then check once.
 - `status not checked` proves neither consent nor health. Startup can skip
   reads for a saved no or invalid preferences. Never force a check.
   The separate Claude Code console can check freshness at startup.
@@ -95,6 +121,18 @@ care see "A site I cannot care for yet" in that guidance.
 
 Use a current start line if present. Do not request one after sign-in.
 If the server is already set up, help the member connect to it.
+If a connected member asks to register that server with the Club, say that
+care, approvals, backups and restores do not depend on it. It uses the Club's
+one server place, which can move once every 30 days. If they still want it, the
+owner runs this on that server. Its terminal prints the server's name and a code;
+the browser shows only the code. They confirm only the code from their own run,
+never a link someone sent. It installs nothing. Never run it yourself:
+
+```sh
+curl -fsSL https://siteworthy.dev/server.sh | sudo sh -s -- --register
+```
+
+Do not offer it unasked or call setup unfinished without it.
 If unsure, ask “Do you have a server, or do I help you start one?”
 
 Explain the first read uses saved evidence from the whole server.
@@ -104,55 +142,52 @@ adds an account, a separate SSH service and an hourly observation timer.
 Skip setup when the person only wants help with evidence they supplied.
 If needed, ask whether a reader already exists. If it does, use its verified
 connection instructions. If `/usr/local/bin/siteworthy` exists, leave it
-in place and stop the install. For a new reader, explain who can reach it.
-Ask which access method the owner wants. If the verified kit lacks the
-chosen option, stop.
+in place and stop the install. The download needs a Club membership. It does
+not register the server or use the membership's server.
 
-- The standard Club reader uses plain SSH with a dedicated key.
-  It listens on all IPv4 interfaces (`0.0.0.0`).
-  The key has no source address restriction. Anyone who can reach the
-  port can try to connect. Access still requires the member's key.
-  If ufw is active, stop for a separate decision about the exact port.
-  Only for this public route and with that approval, add `--open-firewall`
-  with the same port. The installer cannot check the provider's firewall.
-- For a private reader on an existing Tailscale network, verify that the
-  installer and client support this path. Release 20 lacks `--tailnet`.
-  Confirm both devices with the owner outside chat. Verify that `tailscaled`
-  is active and the server's address is a `/32` on `tailscale0`. The reader
-  listens on that address.
-  The key works only from the member's address. The reader can start
-  `tailscaled` at boot. Confirm that dependency with the owner.
+Before giving the command, explain who can reach the reader. It uses plain
+SSH with a dedicated key and listens on all IPv4 interfaces (`0.0.0.0`),
+port 2222. The key has no source address restriction. Anyone who can reach the
+port can try to connect. Access still requires the member's key, which works
+for 90 days. Then take one step in each answer:
 
-Ask the owner to approve installation on the named server, the access
-method, port and end date before giving the command. Require an attended
-install. Without a clear choice, stop. Never fall back to public access.
-Keep the private key on the member's computer. Use only the dedicated
-public key file from that computer. Never ask for keys or private addresses in chat.
+1. The owner can look first. This checks the server and changes nothing:
 
-Verify the signed release and matching kit using an existing trusted key.
-After approval, give one command for the owner to run as root from the
-kit directory. Replace the placeholders locally. For `--sha256`, use the
-Linux AMD64 binary's digest from the verified manifest. Commands require all
-64 lowercase hex digits. Never shorten a command argument. The key expires
-at the start of the chosen future date. The default port is 2222.
-For a different approved port, append `--port PORT`.
-For a private reader, always append
-`--listen SERVER_IPV4 --tailnet MEMBER_IPV4` with distinct addresses in
-`100.64.0.0/10`.
-`--listen` alone does not restrict the key. Never add `--open-firewall` for
-a private reader.
+   ```sh
+   curl -fsSL https://siteworthy.dev/server.sh | sudo sh -s -- --reader-only --check
+   ```
 
-```sh
-bash reader-only.sh install --binary <binary> --sha256 <digest> --member-key-file <public-key-file> --expires <YYYYMMDD>
-```
+   If it answers 404, the installer is not published yet. Say so and stop.
+   A refusal names one next step. Give that step. A passing check is
+   permission for nothing.
+2. Ask the owner to approve the installation on the named server, the public
+   port and the end date. Without a clear choice, stop.
+3. On the member's computer, run
+   `sh <plugin root>/bin/siteworthy-mcp --existing-server-command`. It makes the
+   reader key once and prints the full command. Give that command unchanged;
+   never write one yourself. The owner runs it on the server and confirms the
+   Club sign-in in a browser.
+4. If ufw is active, the command stops before any change. A new firewall rule is
+   a separate owner decision about the exact port. Only with that approval, add
+   the `--open-firewall` option it prints. It cannot check the provider's firewall.
+5. The server prints a reader line. Keep it out of chat. In their own terminal,
+   the member runs `sh <plugin root>/bin/siteworthy-mcp --server-connect` and
+   pastes the line there. The line carries the reader's host key, so the
+   connection accepts no other server. The command saves the connection and
+   checks it. Get the member's agreement before it reads.
 
-If any value is missing, stop. Have the owner verify it locally. Never guess
-a digest. If a firewall blocks access, stop for a separate owner decision.
-Check the receipt for the address, port, expiry and first read. An install
-can succeed with a failed or partial read. Have the owner check the live
-listener. Verify the reader's host key through a trusted channel before
-connecting from the approved computer. Use the `siteworthy-reader-only`
-account and its dedicated key. Do not reuse a Club gate key.
+An install can succeed with a failed or partial read. Say what the receipt says.
+Never ask for private keys or private addresses in chat.
+
+To renew the key, run step 3 again. For a connected server, the command only
+gives the key a new end date, with no sign-in and no new reader line. To remove the reader, the owner
+runs the same `server.sh` with `--reader-only --uninstall`. It removes only what
+the install added. Neither step needs a membership.
+
+This command cannot make a private reader on a Tailscale network. That needs an
+attended install from a Siteworthy reader kit that supports `--tailnet`. Without
+that kit, say so and stop. Never fall back to public access.
+
 Agency teams keep their Tailscale setup.
 
 After the first successful read, use `configured_sites` in

@@ -1,6 +1,6 @@
 {
   "name": "siteworthy",
-  "version": "0.28.0",
+  "version": "0.29.0",
   "description": "Ask Figaro to check a public website for free. See security, speed, accessibility and SEO findings. Invited teams can also read saved hosting inventory and review backup and restore evidence.",
   "author": { "name": "Mason James" },
   "hooks": "./claude/hooks.json",
@@ -11,8 +11,12 @@
       "env": {"SITEWORTHY_CLIENT": "claude"}
     },
     "siteworthy-scan": {
-      "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/app/scan.mjs"]
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-scan"]
+    },
+    "siteworthy-changes": {
+      "command": "sh",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-changes"]
     }
   }
 }

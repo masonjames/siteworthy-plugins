@@ -191,7 +191,8 @@ def describe(claims, now):
         words = ("Agency, " if agency else "Club, ") + claims["state"]
     # An agency has several servers; its account page lists them.
     if not agency:
-        words += " · server " + (claims["server"] or "not registered yet")
+        # An existing server may stay unregistered: nothing waits for it (issue #1392).
+        words += " · " + ("server " + claims["server"] if claims["server"] else "no server on the account")
     until = day(claims["exp"] + OFFLINE_DAYS * DAY)
     if state == "offline":
         return "Siteworthy membership: " + words + " · offline, works until " + until + ". Connect to refresh."

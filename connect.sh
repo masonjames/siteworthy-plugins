@@ -95,6 +95,12 @@ if [ "${1-}" = --client ]; then
         - care_status
         - selected_operation
         - care_events
+        - incident_list
+        - incident_get
+        - receipts
+        - site_list
+        - site_get
+        - session_activity
         - dokploy_live
         - dokploy_live_service
         - dokploy_live_logs\n' "$launcher"
@@ -225,7 +231,7 @@ fi
 # shellcheck disable=SC2086 # validated site:account tokens only
 public=$(python3 -I -B "$helper" "$action" "$server" "$mine" "$address" "$port" "$host_key" $sites) || exit 2
 club=no
-if [ -z "$server" ] && [ "$sites" = "$names:siteworthy-club-reader" ]; then club=yes; fi
+if [ "$action" = club ] || { [ -z "$server" ] && [ "$sites" = "$names:siteworthy-club-reader" ]; }; then club=yes; fi
 if [ -z "$server" ] && [ "$club" = no ] && [ -L "$HOME/.ssh/config" ]; then
     include="Include \"$HOME/.config/siteworthy/ssh-agency-reader.conf\""
     grep -Fxq -- "$include" "$HOME/.ssh/config" || by_hand=yes

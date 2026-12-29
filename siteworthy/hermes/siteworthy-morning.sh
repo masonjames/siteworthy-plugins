@@ -79,7 +79,9 @@ if [ "$status" -eq 0 ] && [ ! -s "$err" ] && awk '
         if (!fresh_snapshot(p[1])) next
         split(p[2], care, " ")
         count = care[2]
-        quiet = (n == 3 && p[3] == "source integrity verified" &&
+        # A restore proof that aged out or failed is news even when every declared
+        # check is fresh. One that was never made is not news every morning.
+        quiet = ((n == 3 || n == 4 && p[4] ~ /^(server restore (proven|not proven|not known); )?([0-9]+ of [0-9]+ site restores proven|site restores not known)$/) && p[3] == "source integrity verified" &&
             count ~ /^[1-9][0-9]*$/ && count + 0 <= 1000000 && p[2] == "care " count " of " count " fresh")
     }
     END { if (NR == 2 && quiet) print header "\n" detail }

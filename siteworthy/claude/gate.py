@@ -3,12 +3,13 @@
   siteworthy-gate setup gate <address> <port> ssh-ed25519 <host key> <account>
   siteworthy-gate chain          check the gate's audit chain against the head kept here
   siteworthy-gate run <name>     ask for a yes, send one named command, show the receipt
+  siteworthy-gate care <site>    put a site in care, one approved step at a time (first_site.py)
 
 The gate (docs/operator-gate.md) runs only names its pinned policy lists. A
 change goes with the approval key, a hardware security key: sshd accepts it
 only with the key's PIN and a touch. `run` reads the yes from the person's own
 terminal, so a model cannot give it. The chain is read with the reader key,
-whose policy can only export it. The head of the chain is kept in
+whose policy can only read. The head of the chain is kept in
 ~/.config/siteworthy/gate-head, so a rewrite on the server shows here.
 See docs/club-install.md#the-operator-gate.
 """
@@ -29,6 +30,7 @@ from contextlib import ExitStack
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 # The launcher's file rules (claude/summary.py): a 0700 ~/.config/siteworthy
 # owned by the user, 0600 regular files, no symlinks, bounded sizes.
@@ -63,10 +65,15 @@ REASONS = ("no-command", "command-not-named", "command-not-allowed", "policy-unr
 # after the person's yes, never through ssh-agent.
 KEYGEN = "ssh-keygen"
 REQUEST_VERSION = "siteworthy-club-request-v1"
+REQUEST_VERSION_V2 = "siteworthy-club-request-v2"  # v1 and the client that drafted it
 REQUEST_NAMESPACE = "siteworthy-club-request-v1"
 REQUEST_MINUTES = 10
 REQUEST_MAX = 192 << 10
 FIELD = re.compile(r"[a-z][a-z0-9_]{0,31}")
+# What a client says about itself, as the gate takes it (sessionactivity.Label).
+# Only a label: it is shown, signed and kept, and never decides anything.
+LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()/+-]{0,47}")
+TOKEN = re.compile(r"[A-Za-z0-9]{24}|(?=[A-Za-z]*[0-9])[A-Za-z0-9]{16}")  # too long for a word: maybe a secret
 WARNING = ("WARNING: the gate's audit record on the server no longer continues the record kept on this "
            "computer (entry {seq}, {sha}). Someone or something rewrote or cut it. Do not trust changes made "
            "since then. Ask in the members' channel before you change anything else.")
@@ -216,7 +223,10 @@ def kept_head():
 def ssh_argv(values, key, name, batch, stdin=False):
     config = home() / ".config" / "siteworthy"
     return [SSH, "-F", "none", "-T", *([] if stdin else ["-n"]), "-i", str(home() / key),
-            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", f"BatchMode={'yes' if batch else 'no'}",
+            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+            # Only the key signs in. A server that could ask for a password would write that prompt itself.
+            "-o", "PreferredAuthentications=publickey", "-o", "PasswordAuthentication=no",
+            "-o", "KbdInteractiveAuthentication=no", "-o", f"BatchMode={'yes' if batch else 'no'}",
             "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={config / KNOWN_HOSTS}",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"HostKeyAlias={HOST_ALIAS}", "-o", "UpdateHostKeys=no",
             "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
@@ -249,6 +259,13 @@ def export(values):
     except (OSError, subprocess.TimeoutExpired):
         raise Failed("could not read the gate's record (no answer)") from None
     if result.returncode == 255:
+        # The gate takes the reader key until the same day as the reader does.
+        try:
+            passed = summary.key_passed(summary.connection().get("name"))
+        except (OSError, summary.Refused, ValueError):
+            passed = None
+        if passed:
+            raise Failed(f"could not read the gate's record: {passed} {summary.KEY_RENEW}")
         raise Failed("could not reach the gate (host key not trusted, SSH refused or unreachable)")
     answer = gate_answer(result.stderr, EXPORT)
     if result.returncode != 0 or not answer or answer[0] != "ran":
@@ -326,14 +343,17 @@ def ask(name, host):
     return answer.rstrip(b"\r\n") == f"yes {name}".encode()
 
 
-def receipt(records, name, seq, host):
-    """The gate's own finished record for this run, from the checked chain."""
+def receipt(records, name, seq, host, signed=b"", drafter=None):
+    """The gate's own finished record for this run, from the checked chain. It names
+    the drafter only when its hash is that of the request signed here."""
     found = [r for r in records if r["seq"] == seq and r["name"] == name and r["phase"] == "finished"]
     if not found:
         return None
     r = found[0]
     return (f"Receipt: `{name}` ran on {host} at {r['at']}, exit {r['exit_code']}, in {r['duration_ms']} ms. "
-            f"Gate record {r['seq']}, checked in the chain kept on this computer.")
+            f"Gate record {r['seq']}, checked in the chain kept on this computer."
+            + (f" Drafted by {' '.join(drafter.values())}, as the app said."
+               if drafter and r["request_sha256"] == hashlib.sha256(signed).hexdigest() else ""))
 
 
 def checked(values):
@@ -349,11 +369,21 @@ def plain(text):
     return "".join(c if c.isprintable() else "?" for c in text)
 
 
+def app_label(value):
+    """{"name", "version"} as an app gives them, or None when they are not two short plain labels."""
+    label = {"name": "", "version": "not-recorded", **(value if isinstance(value, dict) else {})}
+    if len(label) == 2 and all(isinstance(text, str) and LABEL.fullmatch(text) and not TOKEN.search(text)
+                               for text in label.values()):
+        return label
+    return None
+
+
 def request_fields(file):
-    """The fields of a request file: {name: text}, a document's exact bytes as text.
+    """The fields of a request file, {name: text}, a document's exact bytes as text, and who drafted it.
 
     The file is one JSON object. A string value is the field's value. A value
     {"document": "<path>"} is that file's exact bytes, as the command reads them.
+    "drafted_by" is no field: {"name", "version"} of the client that wrote the file.
     """
     try:
         with open(file, "rb") as handle:
@@ -361,6 +391,11 @@ def request_fields(file):
         fields = json.loads(data)
     except (OSError, ValueError):
         raise Failed("the request file is not one readable JSON object") from None
+    drafter = fields.pop("drafted_by", None) if isinstance(fields, dict) else None
+    if drafter is not None:
+        drafter = app_label(drafter)
+        if drafter is None:
+            raise Failed("drafted_by in the request file is not one short plain name and version")
     if len(data) > REQUEST_MAX or not isinstance(fields, dict) or not 1 <= len(fields) <= 16:
         raise Failed("the request file is not one JSON object of 1 to 16 fields")
     out, documents = {}, {}
@@ -376,12 +411,12 @@ def request_fields(file):
                 raise Failed(f"the document for {name} is not a readable UTF-8 file") from None
             if len(raw) > REQUEST_MAX:
                 raise Failed(f"the document for {name} is too large")
-            out[name], documents[name] = text, value["document"]
+            out[name], documents[name] = text, "the file " + value["document"]
         elif isinstance(value, str) and len(value) <= 128:
             out[name] = value
         else:
             raise Failed(f"the request field {name} is not a short text or a document")
-    return out, documents
+    return out, documents, drafter
 
 
 def describe(name, host, fields, documents):
@@ -390,7 +425,7 @@ def describe(name, host, fields, documents):
     for field, value in fields.items():
         if field in documents:
             digest = hashlib.sha256(value.encode()).hexdigest()
-            lines.append(f"  {field}: the file {plain(documents[field])} ({len(value.encode())} bytes, "
+            lines.append(f"  {field}: {plain(documents[field])} ({len(value.encode())} bytes, "
                          f"sha256 {digest[:12]})")
         else:
             lines.append(f"  {field}: {plain(value)}")
@@ -416,28 +451,40 @@ def server_id():
     return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
 
 
-def request_line(name, fields, server, now=None):
+def request_line(name, fields, server, now=None, drafter=None):
     now = now or datetime.now(timezone.utc)
     expires = (now + timedelta(minutes=REQUEST_MINUTES)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return canonical({"version": REQUEST_VERSION, "name": name, "server": server, "nonce": secrets.token_hex(16),
-                      "expires_at": expires, "fields": fields})
+    request = {"version": REQUEST_VERSION, "name": name, "server": server, "nonce": secrets.token_hex(16),
+               "expires_at": expires, "fields": fields}
+    if drafter:
+        request.update({"version": REQUEST_VERSION_V2, "drafted_by": drafter})
+    return canonical(request)
 
 
-def sign(line):
+class NotSent(Failed):
+    """The change ended before the gate could accept it."""
+
+
+def sign(line, child={}):
     """The approval key's signature over the request line. Never through ssh-agent."""
-    environment = {k: v for k, v in os.environ.items() if k not in ("SSH_AUTH_SOCK", "SSH_AGENT_PID")}
+    child = dict(child)
+    environment = {k: v for k, v in child.pop("env", os.environ).items() if k not in ("SSH_AUTH_SOCK", "SSH_AGENT_PID")}
     try:
         result = subprocess.run([KEYGEN, "-Y", "sign", "-f", str(home() / APPROVAL_KEY), "-n", REQUEST_NAMESPACE],
-                                input=line, stdout=subprocess.PIPE, env=environment)
+                                input=line, stdout=subprocess.PIPE, env=environment, timeout=60 * REQUEST_MINUTES if child else None, **child)
     except OSError:
-        raise Failed("cannot start ssh-keygen") from None
+        raise NotSent("cannot start ssh-keygen") from None
+    except subprocess.TimeoutExpired:
+        raise NotSent("your key did not answer in time. Nothing was sent.") from None
     if result.returncode != 0 or not result.stdout.startswith(b"-----BEGIN SSH SIGNATURE-----\n"):
-        raise Failed("the request was not signed (no passphrase, PIN or touch). Nothing was sent.")
+        raise NotSent("the request was not signed (no passphrase, PIN or touch). Nothing was sent.")
     return result.stdout
 
 
-def export_upload(site, directory):
-    """Pin both open files before the person approves exactly this export."""
+def export_upload(site, directory, expected=None, **how):
+    """Pin both open files before the person approves exactly this export.
+
+    expected holds the digests of the export that the care steps started with."""
     if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?", site):
         raise Failed("invalid export site")
     fields = {"site": site}
@@ -468,12 +515,14 @@ def export_upload(site, directory):
                 sources.append((source, info.st_size))
                 fields[prefix + "_sha256"] = digest.hexdigest()
                 fields[prefix + "_bytes"] = str(info.st_size)
-            return run("export-upload", upload=(fields, sources))
+            if expected is not None and any(fields[name] != digest for name, digest in expected.items()):
+                raise Failed("the export files changed since this site was started; use another site name for them")
+            return run("export-upload", upload=(fields, sources), **how)
     except OSError:
         raise Failed("could not open or read the private export files") from None
 
 
-def send_export(argv, header, sources):
+def send_export(argv, header, sources, child={}):
     # ssh consumes a pipe while subprocess.run drains both of its output pipes.
     # A refusal closes the read end; it cannot strand a blocked writer.
     read_fd, write_fd = os.pipe()
@@ -497,12 +546,30 @@ def send_export(argv, header, sources):
     writer.start()
     try:
         with os.fdopen(read_fd, "rb") as body:
-            return subprocess.run(argv, stdin=body, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            return subprocess.run(argv, stdin=body, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **child)
     finally:
         writer.join()
 
 
-def run(name, request=None, upload=None):
+def never_accepted(stderr, values, name, before, after):
+    """True only when ssh itself says that the key was refused, and the checked record has no row for this change."""
+    denied = f"{values['user']}@{values['host']}: Permission denied (".encode()
+    if not stderr.rstrip(b"\n").split(b"\n")[-1].startswith(denied):
+        return False
+    records, note = after
+    return before is not None and records is not None and note is None and not any(
+        r["name"] == name for r in records[len(before):])
+
+
+def run(name, request=None, upload=None, prepared=None, *, yes=None, say=None, child={}, strict=False, drafter=None):
+    """Ask, sign, send and show the receipt. prepared is (fields, {field: what its document is}).
+    drafter is the app_label of the app that asked, or {} when it gave none.
+
+    The person's own terminal asks, shows and takes the key's PIN, unless the chat's
+    form does (changes.py): yes, say and child (for ssh-keygen and ssh) then stand in for it.
+    With strict, a gate record that does not check ends it before the yes."""
+    yes = yes or ask
+    say = say or (lambda text: print(text, flush=True))
     if not NAME.fullmatch(name):
         raise Failed("a named command is lowercase letters, digits and hyphens")
     values = gate_values()
@@ -514,61 +581,83 @@ def run(name, request=None, upload=None):
         fields, sources = upload
         documents = {}
         server = server_id()
-    elif request is not None:
-        fields, documents = request_fields(request)
+    elif prepared is not None:
+        fields, documents = prepared
         server = server_id()
-    _, note = checked(values)
+    elif request is not None:
+        fields, documents, drafter = request_fields(request)
+        server = server_id()
+    before, note = checked(values)
     if note:
-        print(note)
+        say(note)
+        if strict:
+            raise NotSent(note)
     if fields is not None:
-        print(describe(name, host, fields, documents), flush=True)
-    if not ask(name, host):
-        print("Cancelled. Nothing was sent.")
+        say(describe(name, host, fields, documents))
+        if request is not None or drafter is not None:
+            say("  Drafted by: " + (f"{' '.join(drafter.values())} (what the app says about itself; not checked)"
+                                    if drafter else "not recorded"))
+    if not yes(name, host):
+        say("Cancelled. Nothing was sent.")
         return 3
-    body = None
+    body, signed = None, b""
     if fields is not None:
-        print("Signing the request with your approval key: enter its passphrase, or its PIN and a touch, "
-              "only at the prompt that asks for it.", flush=True)
-        line = request_line(name, fields, server)
-        body = line + b"\n" + sign(line)
-    print("Touch your security key when it flashes. Enter its PIN or passphrase only at the prompt that asks "
-          "for it.", flush=True)
+        say("Signing the request with your approval key: enter its passphrase, or its PIN and a touch, "
+            "only at the prompt that asks for it.")
+        signed = request_line(name, fields, server, drafter=drafter)
+        body = signed + b"\n" + sign(signed, child)
+    say("Touch your security key when it flashes. Enter its PIN or passphrase only at the prompt that asks "
+        "for it.")
     try:
         argv = ssh_argv(values, APPROVAL_KEY, name, False, body is not None)
         if upload is not None:
-            result = send_export(argv, body, sources)
+            result = send_export(argv, body, sources, child)
         else:
             result = subprocess.run(argv, input=body,
                                     stdin=subprocess.DEVNULL if body is None else None,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, **child)
     except OSError:
         raise Failed("cannot start ssh") from None
-    if result.returncode == 255 and upload is not None:
-        raise Failed("the upload connection ended without a receipt. Check the gate chain before trying again.")
     if result.returncode == 255:
-        raise Failed("the gate did not accept the approval (no touch or PIN, a revoked key, an untrusted host "
-                     "key or no answer). Nothing ran.")
+        # ssh gives 255 for a refused key, and also for a connection that dropped after the change started.
+        if never_accepted(result.stderr, values, name, before, checked(values)):
+            raise NotSent("the gate did not accept the approval (no touch or PIN, or a revoked key). Nothing ran.")
+        say(f"The connection to the gate ended without an answer for `{name}`. It may have run, or still run: "
+            "do not repeat it. Run `siteworthy-gate chain` and read the record.")
+        return 4
     answer = gate_answer(result.stderr, name)
     output = result.stdout[:65536].decode("utf-8", errors="replace")
-    for line in output.splitlines():
-        print("  | " + "".join(c if c.isprintable() else "?" for c in line))
+    if result.returncode != 0:
+        # The command's own reason. The gate's lines are read below.
+        output += "\n" + "\n".join(line for line in result.stderr[-65536:].decode("utf-8", errors="replace").splitlines()
+                                  if not line.startswith("siteworthy: operator-gate: "))
+    for line in filter(None, output.splitlines()):
+        say("  | " + plain(line))
     if answer is None:
-        print(f"The gate's answer for `{name}` was not understood (exit {result.returncode}). It may have run: "
+        say(f"The gate's answer for `{name}` was not understood (exit {result.returncode}). It may have run: "
               "do not repeat it. Run `siteworthy-gate chain` and read the record.")
         return 4
     records, note = checked(values)
     if note:
-        print(note)
+        say(note)
     if answer[0] == "refused":
-        print(f"Refused by the gate: {answer[1]}. Nothing ran.")
+        say(f"Refused by the gate: {answer[1]}. Nothing ran.")
         return 3
-    line = receipt(records, name, answer[2], host) if records and not note else None
-    if line is None:
-        print(f"`{name}` ran (exit {answer[1]}, gate record {answer[2]}, from the gate's own line), but that record "
+    proof = receipt(records, name, answer[2], host, signed, drafter) if records and not note else None
+    if proof is None:
+        say(f"`{name}` ran (exit {answer[1]}, gate record {answer[2]}, from the gate's own line), but that record "
               "is not checked in the chain kept here. Do not repeat it. Ask in the members' channel.")
         return 4
-    print(line)
+    say(proof)
     return 0 if answer[1] == 0 else 3
+
+
+def first_site():
+    """The guided steps (first_site.py), loaded only when asked for."""
+    spec = importlib.util.spec_from_file_location("siteworthy_first_site", Path(__file__).with_name("first_site.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def main(argv):
@@ -577,6 +666,8 @@ def main(argv):
             return setup(argv[1:])
         if len(argv) == 3 and argv[0] == "export-upload":
             return export_upload(argv[1], argv[2])
+        if argv[:1] == ["care"]:
+            return first_site().main(SimpleNamespace(**globals()), argv[1:])
         if argv == ["chain"]:
             return chain()
         if len(argv) == 4 and argv[0] == "run" and argv[2] == "--request":
@@ -584,7 +675,8 @@ def main(argv):
         if len(argv) == 2 and argv[0] == "run":
             return run(argv[1])
         print("usage: siteworthy-gate setup gate <address> <port> ssh-ed25519 <key> <account> | chain | "
-              "run <name> [--request <file>] | export-upload <site> <private export directory>", file=sys.stderr)
+              "run <name> [--request <file>] | export-upload <site> <private export directory> | "
+              "care <site> [--help]", file=sys.stderr)
         return 2
     except Failed as failure:
         print("siteworthy-gate: " + str(failure), file=sys.stderr)

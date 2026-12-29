@@ -1,6 +1,6 @@
 {
   "name": "siteworthy",
-  "version": "0.28.0",
+  "version": "0.29.0",
   "description": "Ask Figaro to check a public website for free. See security, speed, accessibility and SEO findings. Invited teams can also read saved hosting inventory and review backup and restore evidence.",
   "mcpServers": {
     "siteworthy": {
@@ -9,8 +9,8 @@
       "env": {"SITEWORTHY_CLIENT": "gemini"}
     },
     "siteworthy-scan": {
-      "command": "node",
-      "args": ["${extensionPath}/app/scan.mjs"]
+      "command": "sh",
+      "args": ["${extensionPath}/bin/siteworthy-scan"]
     }
   }
 }

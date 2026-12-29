@@ -1,0 +1,39 @@
+#!/bin/sh
+# Starts the free scan server with Node 18 or newer. Without one it starts a
+# small stand-in, so the assistant can say what is missing (#1412).
+set -eu
+case $0 in
+    */*) root=$(CDPATH='' cd -P "${0%/*}/.." && pwd -P) ;;
+    *) printf 'siteworthy-scan: run the launcher by its path\n' >&2; exit 2 ;;
+esac
+# Desktop apps often start with a short PATH. The person's own Node comes first.
+PATH="${PATH:-/usr/bin:/bin}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH
+
+found=none
+if command -v node >/dev/null 2>&1; then
+    major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null </dev/null) || major=0
+    case $major in
+        ''|*[!0-9]*) major=0 ;;
+    esac
+    [ "$major" -lt 18 ] || exec node "$root/app/scan.mjs"
+    found=old
+fi
+# Apple's /usr/bin/python3 without the Command Line Tools only opens an install
+# window, so look for the Python it would start and never start it without one.
+# xcode-select can name a folder that is gone; it opens no window itself.
+works() {
+    case $(command -v python3) in
+        '') return 1 ;;
+        /usr/bin/python3)
+            if [ -x /usr/bin/xcode-select ]; then
+                tools=$(/usr/bin/xcode-select -p 2>/dev/null) && [ -x "$tools/usr/bin/python3" ] || return 1
+            fi ;;
+    esac
+    python3 -I -c '' >/dev/null 2>&1 </dev/null
+}
+works || {
+    printf 'siteworthy-scan: Node.js 18 or newer is required (https://nodejs.org)\n' >&2
+    exit 2
+}
+exec python3 -I "$root/app/scan_needs_node.py" "$found"

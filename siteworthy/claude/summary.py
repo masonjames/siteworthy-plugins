@@ -1,6 +1,8 @@
+import contextlib
 import datetime
 import errno
 import fcntl
+import io
 import json
 import math
 import os
@@ -57,11 +59,15 @@ MCP_REQUESTS = b"".join(json.dumps(message, separators=(",", ":")).encode() + b"
      "params": {"name": "inventory_freshness", "arguments": {}}},
     {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
      "params": {"name": "care_status", "arguments": {}}},
+    {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+     "params": {"name": "incident_list", "arguments": {}}},
 ))
 AGE = r"(?:[0-9]{1,12} s|[0-9]{1,12} min|[0-9]{1,12} h [0-9]{1,12} min|[0-9]{1,12} d [0-9]{1,12} h)"
 MCP_LINE = re.compile(
     r"snapshot (?:" + AGE + r"|stale|age not established \(reader clock\)) · care "
     r"(?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · source integrity (?:verified|not verified))"
+    r"(?: · (?:server restore (?:proven|proof too old|check failed|not proven|not known); )?"
+    r"(?:[0-9]{1,7} of [0-9]{1,7} site restores proven(?:, [0-9]{1,7} too old)?(?:, [0-9]{1,7} failed)?|site restores not known))?"
     r"|partial snapshot " + AGE + r" · containerd comparison refused · care not declared"
 )
 # --check sends the setup skill's handshake and nothing else.
@@ -101,6 +107,10 @@ CODEX_UPDATE = (KIT_UPDATE + "codex plugin marketplace upgrade siteworthy-agents
 ANTIGRAVITY_UPDATE = (KIT_UPDATE + "agy plugin install "
                       "https://github.com/masonjames/siteworthy-plugins/tree/main/siteworthy, then restart Antigravity")
 GEMINI_UPDATE = KIT_UPDATE + "gemini extensions update siteworthy"
+# A Club member updates their own server (issue #1408). Only a Club server has
+# this reader account, and install_server.py prints the same command.
+CLUB_READER = "siteworthy-club-reader@"
+SERVER_UPDATE = "curl -fsSL https://siteworthy.dev/server.sh | sudo sh -s -- --update"
 
 # First-run start lines (issue #967). Each is fixed text; the Scanned and
 # Member lines add only a site name of the SITE shape, a server name of the
@@ -112,9 +122,11 @@ AGENCY_ENDED = "Siteworthy: your Agency plan ended." + ENDED.split("ended.", 1)[
 ENDINGS = {"club-ended": ENDED, "agency-ended": AGENCY_ENDED}
 PLANS = {"club": "you are in the Club", "agency": "you are on an Agency plan"}
 MEMBER = "Siteworthy: %s. Your server is not connected yet. Ask Figaro how to connect it."
-# The Club's Member line says what is not done yet (issue #986): the Club
-# installer has not registered a server, or this computer has no connection.
-CLUB_NO_SERVER = "Siteworthy: you are in the Club. Your server is not set up yet. Ask Figaro how to set it up."
+# The Club's Member line says what is not done yet (issue #986): the account
+# has no server, or this computer has no connection. Registering an existing
+# server is optional (issue #1392), so the first line claims only the missing
+# connection.
+CLUB_NO_SERVER = "Siteworthy: you are in the Club. This computer is not connected to a server yet. Ask Figaro to connect your server or start a new one."
 CLUB_SERVER = ("Siteworthy: you are in the Club. Your server %s is set up. "
                "This computer is not connected to it yet. Ask Figaro how to connect it.")
 # A free scan kept on this computer stays shown after a sign-in.
@@ -125,6 +137,7 @@ UNREACHABLE_NEXT = ("Next step: make sure this computer can reach the server, "
                     "then ask Figaro to check the connection.")
 # connect.sh names the reader with this SSH Host alias and makes this key.
 INVITE_HOST = "siteworthy-agency-reader"
+CLUB_ACCOUNTS = ("siteworthy-club-reader", "siteworthy-reader-only")  # reader_invite.py
 INVITE_KEY = ".ssh/siteworthy_agency_reader_ed25519"
 # ~/.config/siteworthy/first-run: what the scan client and the sign-in leave
 # for the start line. It is data, read like a connection file.
@@ -148,6 +161,14 @@ FIRST_CONNECTED = "Siteworthy: first connected session on this computer."
 # else. connect.sh writes it; a reader that answers for a name removes that
 # name. A name in it is only compared, never printed.
 WAITING_FILE = "waiting"
+# ~/.config/siteworthy/reader-key-expires: the day each connection's server last
+# said it stops taking this computer's reader key (issue #1407), one
+# <name>=<YYYYMMDD> per line. ssh refuses an ended key like any other, so only
+# this record can say why.
+KEY_DATES = "reader-key-expires"
+KEY_DATE = re.compile(r"20[0-9]{6}")
+KEY_WARN_DAYS = 7
+KEY_RENEW = "Next step: ask Figaro for the command that renews it on your server."
 MAX_LIST_PROFILES = 64
 
 
@@ -177,6 +198,19 @@ def older_note(release, update, version=None):
             + str(release) + "). Update it: " + update + ".")
 
 
+def behind_note(release, argv, version=None):
+    """One line saying a Club server is older than this plugin, with the
+    server's update command; None for any other server and wherever
+    older_note would not know. A plugin is published only with its release."""
+    match = PLUGIN_VERSION.fullmatch((plugin_version() if version is None else version) or "")
+    if type(release) is not int or release < 1 or not match or release >= int(match.group(1)):
+        return None
+    if not any(part.startswith(CLUB_READER) for part in argv):
+        return None
+    return ("Your server runs Siteworthy release " + str(release) + ". Release " + match.group(1)
+            + " is out. To update the server, run this on it: " + SERVER_UPDATE)
+
+
 def voice_hint(values):
     """One fixed SessionStart hint line for a validated `voice` preference,
     or None when `voice` is absent."""
@@ -189,6 +223,82 @@ def meta_release(result):
     meta = result.get("_meta") if type(result) is dict else None
     release = meta.get("siteworthy/installed_release") if type(meta) is dict else None
     return release if type(release) is int and 0 < release < 10**9 else None
+
+
+def key_day(value):
+    """The date of one YYYYMMDD text, or None."""
+    try:
+        return datetime.datetime.strptime(value, "%Y%m%d").date() if KEY_DATE.fullmatch(value) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def meta_key_day(result):
+    """The reader key's end date an initialize result reports in _meta, or None."""
+    meta = result.get("_meta") if type(result) is dict else None
+    return key_day(meta.get("siteworthy/reader_key_expires")) if type(meta) is dict else None
+
+
+def key_days_left(day):
+    return (day - datetime.datetime.now(datetime.timezone.utc).date()).days
+
+
+def key_day_words(day):
+    return "%s %d, %d" % (day.strftime("%B"), day.day, day.year)
+
+
+def key_dates(raw=None):
+    """The kept dates. Only a named connection has one; an unnamed one reads no file."""
+    return small_marker(KEY_DATES, lambda key, value: NAME.fullmatch(key) and key_day(value), raw=raw)
+
+
+def keep_key_day(name, day):
+    """Keep what the server that just answered for `name` said about its key:
+    a date, or None for no date. Writes only a change; a failure changes no output,
+    and a file that cannot be read is left as it is: it holds other connections' dates."""
+    text = day.strftime("%Y%m%d") if day else None
+    if not name:
+        return
+    try:
+        directory = config_directory()
+        try:
+            lock_directory(directory)
+            try:
+                raw = private_file(KEY_DATES, directory, 4096, KEY_DATES)
+            except FileNotFoundError:
+                raw = b""
+            dates = key_dates(raw)
+            if dates.get(name) == text or (raw.strip(b"\n") and not dates):
+                return
+            dates.pop(name, None)
+            if text:
+                dates[name] = text
+            data = "".join(key + "=" + dates[key] + "\n" for key in sorted(dates)).encode("ascii")
+            if len(data) <= 4096:
+                replace_private(directory, KEY_DATES, data)
+        finally:
+            os.close(directory)
+    except (Refused, OSError, ValueError):
+        pass
+
+
+def key_warning(day):
+    """The warning for a key that still works, from KEY_WARN_DAYS before its end, or None."""
+    if day is None or key_days_left(day) > KEY_WARN_DAYS:
+        return None
+    left = key_days_left(day)
+    return ("this computer's reader key stops working on " + key_day_words(day) + " (UTC)"
+            + (", in %d day%s" % (left, "" if left == 1 else "s") if left > 0 else "")
+            + ". Ask Figaro to renew it.")
+
+
+def key_passed(name):
+    """What to say when the server refused and the kept end date has passed, or
+    None. The date is known; that it is the cause is not, so only the date is said."""
+    day = key_day(key_dates().get(name)) if name else None
+    if day is None or key_days_left(day) > 0:
+        return None
+    return "the end date of this computer's reader key has passed (" + key_day_words(day) + ")."
 
 
 def fail(message):
@@ -327,6 +437,20 @@ def connection(name=None, *, expected=ANY_CONNECTION):
         return parse(raw)
     values["name"] = name
     return values
+
+
+def lock_directory(directory):
+    """Take the writer lock on the open config directory, or raise BlockingIOError
+    after a second. Closing the directory releases it."""
+    deadline = time.monotonic() + 1
+    while True:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
 
 
 def replace_private(directory, name, data):
@@ -559,15 +683,7 @@ def remember(setting):
         fail(UNSAFE)
     try:
         # A concurrent tour must not overwrite a new read choice.
-        deadline = time.monotonic() + 1
-        while True:
-            try:
-                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
+        lock_directory(directory)
         memory = welcome_memory(directory)
         if memory is None:
             if key != "reads":
@@ -932,6 +1048,20 @@ def start(update=CLAUDE_UPDATE, memory=False):
             print(line)
 
 
+def start_hook():
+    """Print the start lines as Claude Code's SessionStart JSON. Plain hook output
+    reaches only the model, so `systemMessage` shows the person the same lines,
+    without the fixed lines that speak to Figaro (issue #1411)."""
+    for_figaro = {*READS.values(), FIRST_CONNECTED, *VOICE_HINTS.values()}
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        start(memory=True)
+    lines = buffer.getvalue().splitlines()
+    print(json.dumps({
+        "systemMessage": "\n".join(line for line in lines if line not in for_figaro),
+        "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n".join(lines)}}))
+
+
 def state_lines(update, marker=None, *, session_start=False, skip_status=False):
     """Print one state's lines. Returns whether a reader answered (Connected)
     and the named connection's name, or None."""
@@ -967,6 +1097,9 @@ def state_lines(update, marker=None, *, session_start=False, skip_status=False):
         # The local selection alone cannot confirm access or finish the tour.
         prefix = "Siteworthy" + (" (" + name + ")" if name else "")
         print(prefix + ": status not checked. Ask Figaro to check it.")
+        ending = name and (key_passed(name) or key_warning(key_day(key_dates().get(name))))
+        if ending:
+            print(prefix + ": " + ending)
         connected = False
     else:
         connected = status_summary(ssh_argv(values, is_summary=True), name, update,
@@ -1117,8 +1250,8 @@ def partial_inventory(freshness, care):
     # the independent containerd comparison and an explicit empty declaration.
     # Restrict both projections to their host fields. A selection, receipt,
     # scoped answer or other evidence needs the full reader.
-    common = {"notice", "observed_at", "reader_clock_status", "failures", "failures_omitted"}
-    if (set(freshness) - common - {"age_seconds", "stale"}
+    common = {"notice", "observed_at", "reader_clock_status", "failures", "failures_omitted", "stale_sources", "oldest_source"}
+    if (set(freshness) - common - {"age_seconds", "stale", "sources"}
             or set(care) - common - {"care_status", "care_expectations", "receipt_log"}
             or freshness["stale"] or not 0 <= freshness["age_seconds"] <= 86400):
         return False
@@ -1146,9 +1279,42 @@ def server_label(replies):
     return None
 
 
+INCIDENTS_UNKNOWN = "incidents not known"
+
+
+def incident_words(message):
+    """What the first line says before the care word: "" when nothing is open
+    or the reader has no incident_list (an older or a selected-site reader).
+    An answer which cannot be read is said, never passed over as none open."""
+    unknown = INCIDENTS_UNKNOWN
+    try:
+        if message is None:
+            return unknown
+        if "error" in message:
+            return "" if section(message["error"]).get("code") in (-32601, -32602) else unknown
+        result = section(message["result"])
+        if result.get("isError", False) is not False:
+            return unknown
+        found = section(section(result["structuredContent"])["incident_list"])
+        rows = [section(row) for row in found["incidents"]]
+        urgent = [row for row in rows if text(row["severity"]) in ("critical", "urgent")]
+        if count(found["open"], 1000) != len(rows) or count(found["urgent"], 1000) != len(urgent):
+            return unknown
+        if urgent:
+            states = {text(row["evidence"]) for row in urgent}
+            stale = "" if states == {"current"} else ", evidence stale" if states == {"stale"} else ", some evidence stale"
+            return "%d urgent incident%s%s" % (len(urgent), "" if len(urgent) == 1 else "s", stale)
+        status = text(found["overall_status"])
+        if status == "holding" or status == "not-known" and not rows:
+            return ""
+        return "%d incident%s open" % (len(rows), "" if len(rows) == 1 else "s") if rows else unknown
+    except (KeyError, TypeError, ValueError, RecursionError):
+        return unknown
+
+
 def mcp_hint(output):
     """Return (word, line, optional release, optional server name) from a forced
-    reader's three replies. Keep the two status lines independent of both
+    reader's replies. Keep the two status lines independent of both
     hints and of this machine's clock."""
     try:
         lines = output.split(b"\n")
@@ -1159,17 +1325,41 @@ def mcp_hint(output):
             message = section(json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
                                          parse_float=finite, parse_constant=refuse))
             ident = message.get("id")
-            if (set(message) != {"jsonrpc", "id", "result"} or message["jsonrpc"] != "2.0"
-                    or type(ident) is not int or ident not in (1, 2, 3) or ident in replies):
+            if (message.get("jsonrpc") != "2.0" or type(ident) is not int
+                    or ident not in (1, 2, 3, 4) or ident in replies):
                 return None
-            replies[ident] = section(message["result"])
+            if ident != 1 and set(message) == {"jsonrpc", "id", "error"}:
+                replies[ident] = message if ident == 4 else {"isError": True}
+                continue
+            if set(message) != {"jsonrpc", "id", "result"}:
+                return None
+            replies[ident] = message if ident == 4 else section(message["result"])
+        incidents = incident_words(replies.pop(4, None))
         if len(replies) != 3:
             return None
         init = replies[1]
         if init.get("protocolVersion") != PROTOCOL or section(init["serverInfo"]).get("name") != "siteworthy":
             return None
         hint = mcp_status(replies)
-        return hint + (meta_release(init), server_label(replies)) if hint else None
+        if not hint:
+            # An unreadable care answer does not hide an incident which was read.
+            return ((incidents + " · unreadable", "", None, None)
+                    if incidents and incidents != INCIDENTS_UNKNOWN else None)
+        if incidents:
+            hint = (incidents + " · " + hint[0], hint[1])
+        return hint + (meta_release(init), server_label(replies))
+    except (KeyError, ValueError, RecursionError):
+        return None
+
+
+def forced_reader(output):
+    """The initialize result of a forced reader's output, or None. Its key's end
+    date counts even when the reports after it cannot be read."""
+    try:
+        message = section(json.loads(output.split(b"\n", 1)[0].decode("utf-8"), object_pairs_hook=unique,
+                                     parse_float=finite, parse_constant=refuse))
+        init = section(message["result"]) if message.get("id") == 1 else {}
+        return init if section(init["serverInfo"]).get("name") == "siteworthy" else None
     except (KeyError, ValueError, RecursionError):
         return None
 
@@ -1244,6 +1434,38 @@ def receipt_agrees(source, log, expectations):
             if not value.strip() or (reference is not None and value != reference.get(key)):
                 return False
     return True
+
+
+# The reader's own sentence for each server-copy state, word for word
+# (internal/mcp/recovery_proof.go). No server text is printed.
+SERVER_RESTORE = {
+    "verified": "server restore proven",
+    "stale": "server restore proof too old",
+    "failed": "server restore check failed",
+    "unproven": "server restore not proven",
+    "unknown": "server restore not known",
+}
+
+
+def recovery_words(proof):
+    """The reader's one recovery answer in fixed words, or None when it gave none
+    this hint understands. The server copy and the sites are separate claims."""
+    try:
+        sites = section(proof["sites"])
+        if type(sites["known"]) is not bool:
+            return None
+        words = "site restores not known"
+        if sites["known"]:
+            total = count(sites["total"], 10 ** 6)
+            words = "%d of %d site restores proven" % (count(sites["proven"], total), total)
+            for key, word in (("stale", "too old"), ("failed", "failed")):
+                if count(sites.get(key, 0), total):
+                    words += ", %d %s" % (sites[key], word)
+        if "server" in proof:
+            words = SERVER_RESTORE[text(section(proof["server"])["state"])] + "; " + words
+        return words
+    except (KeyError, ValueError, TypeError):
+        return None
 
 
 def mcp_status(replies):
@@ -1334,7 +1556,11 @@ def mcp_status(replies):
         snapshot = "stale"
     else:
         snapshot = human_age(age)
-    return word, "snapshot " + snapshot + " · " + care_words
+    line = "snapshot " + snapshot + " · " + care_words
+    recovery = recovery_words(care.get("recovery_proof"))
+    if recovery and printable(line + " · " + recovery):
+        line += " · " + recovery
+    return word, line
 
 
 def printable(line):
@@ -1342,17 +1568,18 @@ def printable(line):
             and all(ord(char) >= 0x20 and ord(char) != 0x7f for char in line))
 
 
-def exchange(argv, requests):
+def exchange(argv, requests, partial=False, seconds=10, limit=65536):
     """Write requests to one ssh session, close its stdin and read its stdout
     within the deadline and output limit. Returns (exit, output, failure):
     failure is None, "start" (ssh did not start), "deadline", "network",
-    "limit" or "read"; after a failure the output is empty and the exit 255."""
+    "limit" or "read"; after a failure the output is empty and the exit 255,
+    except that partial keeps the whole lines which came before the deadline."""
     output = b""
     stderr_buf = bytearray()
     code = 255
     failure = None
     # Bound both elapsed time and bytes; never inherit or replay SSH stderr.
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + seconds
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, interrupted)
     try:
@@ -1375,7 +1602,7 @@ def exchange(argv, requests):
                     while selector.get_map():
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
-                            raise subprocess.TimeoutExpired(argv, 10)
+                            raise subprocess.TimeoutExpired(argv, seconds)
                         events = selector.select(min(remaining, 0.5))
                         # ssh has exited while a group member it started keeps
                         # stdout open: what was read is the report; the member
@@ -1389,7 +1616,7 @@ def exchange(argv, requests):
                                 continue
                             if key.data == "stdout":
                                 output += chunk
-                                if len(output) > 65536:
+                                if len(output) > limit:
                                     raise ValueError("output limit")
                             elif len(stderr_buf) < 4096:
                                 stderr_buf.extend(chunk[:4096 - len(stderr_buf)])
@@ -1408,7 +1635,8 @@ def exchange(argv, requests):
             except (OSError, ValueError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
                 kill_group(process)
                 process.wait()
-                output = b""
+                output = (output[:output.rfind(b"\n") + 1]
+                          if partial and isinstance(error, subprocess.TimeoutExpired) else b"")
                 if isinstance(error, KeyboardInterrupt):
                     raise
                 failure = ("deadline" if isinstance(error, subprocess.TimeoutExpired)
@@ -1427,21 +1655,29 @@ def status_summary(argv, name=None, update=CLAUDE_UPDATE, waiting=None, session_
     # A named connection is shown on the first line, so a person looking
     # after two sites always sees which one this is.
     prefix = "Siteworthy" + (" (" + name + ")" if name else "") + ": "
-    code, output, failure = exchange(argv, MCP_REQUESTS)
+    code, output, failure = exchange(argv, MCP_REQUESTS, partial=True)
     words = {0: "ok", 1: "unreadable", 2: "misconfigured",
              3: "needs attention", 4: "busy"}
     report = output.split(b"\n", 1)[0] == STATUS_HEADER
-    hint = None if report or code != 0 else mcp_hint(output)
+    # A slow incident_list must not discard the replies which came before it.
+    answered = not report and (code == 0 or failure == "deadline")
+    hint = mcp_hint(output) if answered else None
+    init = forced_reader(output) if answered else None
+    if init:
+        keep_key_day(name, meta_key_day(init))
+    warning = key_warning(meta_key_day(init))
     if hint:
         print(prefix + hint[0])
         if printable(hint[1]) and MCP_LINE.fullmatch(hint[1]):
             print(hint[1])
+        if warning:
+            print(prefix + warning)
         # SessionStart can offer a private-kit update without another read. Preserve
         # the forced reader's exact --summary lines for the Hermes morning check.
         if session_start:
             if hint[3]:
                 print('Reader reports server label "' + hint[3] + '".')
-            note = older_note(hint[2], update)
+            note = older_note(hint[2], update) or behind_note(hint[2], argv)
             if note:
                 print(note)
         return True
@@ -1451,13 +1687,22 @@ def status_summary(argv, name=None, update=CLAUDE_UPDATE, waiting=None, session_
     if word == "unreachable":
         # Exit 255 can also mean a host key mismatch or a network failure.
         # The record says only that setup did not confirm access.
-        if code == 255 and failure is None and waiting is not None and waiting():
+        passed = key_passed(name)
+        if code == 255 and failure is None and passed:
+            print(prefix + passed)
+        elif code == 255 and failure is None and waiting is not None and waiting():
             print(prefix + WAITING)
         else:
             print(prefix + word)
             print(UNREACHABLE_NEXT)
+            if passed:
+                print(prefix + passed)
+        if passed:
+            print(KEY_RENEW)
         return False
     print(prefix + word)
+    if warning:
+        print(prefix + warning)
     if report and code in words:
         # The report's second line is the Summary title and its third the
         # Summary line; only that third line is considered, so a matching
@@ -1469,18 +1714,20 @@ def status_summary(argv, name=None, update=CLAUDE_UPDATE, waiting=None, session_
         # The report's last section, when the server runs from an installed
         # release, is "Release" and one "Installed release: N" line.
         release = RELEASE_LINE.fullmatch(lines[-2]) if len(lines) > 3 and lines[-3] == "Release" and lines[-1] == "" else None
-        note = older_note(int(release.group(1)), update) if release else None
-        if note:
-            print(note)
+        if release:
+            release = int(release.group(1))
+            note = older_note(release, update) or behind_note(release, argv)
+            if note:
+                print(note)
     return True
 
 
 def handshake(output):
     """Return the verdict for exactly two replies, to initialize (id 1) and
     tools/list (id 2), or None when the output is not a Siteworthy server's.
-    A connected verdict comes with the installed release the server reports
-    (or None). Only the version label and that release are taken from the
-    server, and the label only when it matches VERSION."""
+    A connected verdict comes with the installed release and the reader key's
+    end date the server reports (or None). Only the version label and those
+    two are taken from the server, and the label only when it matches VERSION."""
     try:
         lines = output.split(b"\n")
         if lines.pop() != b"":
@@ -1513,7 +1760,7 @@ def handshake(output):
     version = server["version"]
     if not VERSION.fullmatch(version):
         version = "(version not shown)"
-    return "connected · siteworthy " + version + " · protocol " + PROTOCOL, meta_release(init)
+    return "connected · siteworthy " + version + " · protocol " + PROTOCOL, meta_release(init), meta_key_day(init)
 
 
 def named(verdict, name):
@@ -1535,13 +1782,22 @@ def check(argv, name=None):
     elif code == 255:
         # ssh exits 255 for an untrusted host key, a refused login and an
         # unreachable host alike, and its stderr is never read: one reason.
-        verdict = "not connected: SSH failed (host key not trusted, SSH refused or unreachable)"
+        # Only the kept end date can say more.
+        verdict = "not connected: " + (key_passed(name)
+                                       or "SSH failed (host key not trusted, SSH refused or unreachable)")
     elif code != 0:
         verdict = "not connected: not a Siteworthy server"
     else:
         verdict = handshake(output) or "not connected: not a Siteworthy server"
-    verdict, release = verdict if type(verdict) is tuple else (verdict, None)
+    verdict, release, key_end = verdict if type(verdict) is tuple else (verdict, None, None)
     print(named(verdict, name))
+    if verdict.startswith("connected "):
+        keep_key_day(name, key_end)
+        warning = key_warning(key_end)
+        if warning:
+            print("Siteworthy: " + warning)
+    elif code == 255 and failure is None and key_passed(name):
+        print(KEY_RENEW)
     for client, update in (
         ("Claude Code", CLAUDE_UPDATE),
         ("ChatGPT or Codex", CODEX_UPDATE),
@@ -1551,6 +1807,9 @@ def check(argv, name=None):
         note = older_note(release, update)
         if note:
             print("In " + client + ": " + note)
+    note = behind_note(release, argv)
+    if note:
+        print(note)
     return 0 if verdict.startswith("connected ") else 1
 
 
@@ -1564,7 +1823,7 @@ def ssh_argv(values, is_summary=False):
             "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
             "--", values["user"] + "@" + values["host"], "siteworthy",
             "status" if is_summary else "mcp", "--state-dir", values["state_dir"]]
-    if "invite" in values or (values["host"] == INVITE_HOST and values["user"] == "siteworthy-club-reader"):
+    if "invite" in values or (values["host"] == INVITE_HOST and values["user"] in CLUB_ACCOUNTS):
         # Also pin the Club reader to the run-card home. OpenSSH can use
         # the login account's config even when HOME points somewhere else.
         suffix = "-" + values["invite"].split(":")[0] if "invite" in values else ""
@@ -1578,16 +1837,90 @@ def ssh_argv(values, is_summary=False):
     return argv
 
 
+# Every verb the launcher takes, for --help and for main(), which refuses any
+# other: (verb, what follows it, whether it contacts the server, what it does).
+SERVER, OTHER = "server", "service"
+VERBS = (
+    ("Read the server. Nothing here can change it", (
+        ("status", "", SERVER, "the first line of a session: what needs attention"),
+        ("incidents", "", SERVER, "the open incidents"),
+        ("sites", "", SERVER, "each site: care, backup, restore and what is not known"),
+        ("receipts", "", SERVER, "the newest receipts"),
+        ("--call", "<tool> [--arg key=value]...", SERVER, "one reader tool, as JSON"),
+        ("--reader-tools", "", SERVER, "what an agent can ask, with the size of each tool"),
+        ("--wait", "<receipt id or check> [--for <minutes>]", SERVER, "return when that receipt is recorded"),
+        ("--check", "[connection]", SERVER, "test the connection"),
+        ("--summary", "", SERVER, "the same lines as status, for a schedule: always exit 0"),
+    )),
+    ("Connections on this computer", (
+        ("--connections", "", "", "the saved connections"),
+        ("--current", "", "", "the connection that the next session uses"),
+        ("--use", "<connection>", "", "choose the connection for the next session"),
+        ("--server-command", "", "", "print the command that sets up a new server or renews its reader key"),
+        ("--existing-server-command", "", "", "the same for a server that already runs sites"),
+        ("--server-connect", "", SERVER, "paste the server's reader line, then save and check it"),
+        ("--dry-run", "", "", "print the ssh command and do not run it"),
+    )),
+    ("Membership and the weekly check", (
+        ("--sign-in", "", OTHER, "start the Club sign-in"),
+        ("--sign-in-finish", "", OTHER, "finish it after you confirm in the browser"),
+        ("--membership", "", OTHER, "the membership on this computer"),
+        ("--week", "", OTHER, "the saved week of free checks"),
+        ("--connect-week", "", OTHER, "link this computer to a week of free checks"),
+        ("--daily-email", "<site> <scan time>", OTHER, "ask for the daily check of a scanned site by email"),
+    )),
+    ("This computer's settings", (
+        ("--tools", "", "", "which other site tools the AI clients have"),
+        ("--tools-remember", "<id>=no|ask", "", "keep or forget a no to one of them"),
+        ("--remember", "<key>=<value>", "", "keep an answer: reads=yes, reads=no or tour=shown"),
+        ("--help", "", "", "this text"),
+    )),
+    ("Used by the plugin", (
+        ("--start", "", SERVER, "the start lines of a session"),
+        ("--start-hook", "", SERVER, "the start lines, as Claude Code's hook JSON"),
+        ("--rejoin-hint", "", "", "one line after an ended membership"),
+        ("--claim-rating-line", "", "", "whether to show the rating line"),
+        ("--claim-daily-offer", "", "", "whether to offer the daily check"),
+    )),
+)
+READ_VERBS = ("incidents", "sites", "receipts", "--call", "--reader-tools", "--wait")
+
+
+def show_help():
+    import shlex  # the start hook must open no file that only --help needs
+    print("Usage: sh " + shlex.quote(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                                "bin", "siteworthy-mcp")) + " [verb]\n"
+          "With no verb it is the MCP server that an AI client starts.\n"
+          "* contacts your server, + contacts a Siteworthy service. The others stay on this computer.")
+    for title, verbs in VERBS:
+        print("\n" + title + ":")
+        for verb, rest, contacts, what in verbs:
+            mark = {SERVER: "*", OTHER: "+"}.get(contacts, " ")
+            print((" " + mark + " " + verb + " " + rest).rstrip() + "\n       " + what)
+
+
 def main():
     args = sys.argv[1:]
+    if args and args[0] not in {verb[0] for _, verbs in VERBS for verb in verbs}:
+        fail("unsupported launcher arguments")
+    if args == ["--help"]:
+        show_help()
+        return 0
+    if args[:1] and args[0] in READ_VERBS:
+        # One read from a terminal is its own module (reads.py), through the
+        # same connection, SSH options and forced reader as the MCP server.
+        here = os.path.dirname(os.path.abspath(__file__))
+        os.execv(sys.executable, [sys.executable, "-I", os.path.join(here, "reads.py")] + args)
+    if args == ["status"]:
+        return 0 if state_lines(CLAUDE_UPDATE)[0] else 1
     if args in (["--sign-in"], ["--sign-in-finish"], ["--membership"]):
         # Club membership is its own module (membership.py). Nothing in this
         # file reads the membership token: status, check and the MCP session
         # work the same without it.
         here = os.path.dirname(os.path.abspath(__file__))
         os.execv(sys.executable, [sys.executable, "-I", os.path.join(here, "membership.py")] + args)
-    if args in (["--server-command"], ["--server-connect"]):
-        # Setting up a Club member's new server is its own module (new_server.py).
+    if args in (["--server-command"], ["--existing-server-command"], ["--server-connect"]):
+        # Setting up a Club member's new or existing server is its own module (new_server.py).
         here = os.path.dirname(os.path.abspath(__file__))
         os.execv(sys.executable, [sys.executable, "-I", os.path.join(here, "new_server.py")] + args)
     if args[:1] in (["--tools"], ["--tools-remember"]):
@@ -1643,7 +1976,7 @@ def main():
     elif len(args) == 2 and args[0] == "--remember":
         remember(args[1])
         return 0
-    elif args not in ([], ["--dry-run"], ["--summary"], ["--start"], ["--check"]):
+    elif args not in ([], ["--dry-run"], ["--summary"], ["--start"], ["--start-hook"], ["--check"]):
         fail("unsupported launcher arguments")
     if args[:1] == ["--use"]:
         try:
@@ -1658,6 +1991,9 @@ def main():
         return 0
     if args in (["--summary"], ["--start"]):
         start(memory=args == ["--start"])
+        return 0
+    if args == ["--start-hook"]:
+        start_hook()
         return 0
     checking = args[:1] == ["--check"]
     try:

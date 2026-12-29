@@ -22,7 +22,10 @@ Never promise access, coverage, action or background work.
 
 The direct reader offers eleven read-only tools. Use `{}` for the ten
 ordinary reads. Only `care_events` can also take one opaque `cursor`
-(maximum 4096 bytes). Never send approval, human presence, instructions
+(maximum 4096 bytes). A whole-server reader can add `incident_list` (`{}`)
+and `incident_get` (one `id` from that list), and `session_activity` (`{}`), which
+lists reads and the app that made them. `receipts` (`{}`) reads receipts alone. A newer reader adds `site_list`
+(`{}`, `limit` or `cursor`) and `site_get` (one `site` from that list). Never send approval, human presence, instructions
 or other extra fields. Respect refusals. Client hooks do not restrict a
 shell or grant SSH access. The server must enforce read-only scope.
 
@@ -48,10 +51,16 @@ cannot establish that path. Stop if it is unclear.
   approval. Only help prepare a file on an explicit request allowed by
   the gate policy. Use its exact fields in one JSON object, with strings
   or `{"document":"<local path>"}` references. Keep documents local.
+  Add `"drafted_by":{"name":"…","version":"…"}` from `this_client` in
+  `session_activity`. Never guess it: leave it out if you cannot read it.
+  Call `change_send` only when they ask for that change, once, with a name
+  from `change_options`. Only their yes in its form and their own key send it.
+  Never answer the form for them or ask for a PIN or passphrase.
   Only the operator runs `siteworthy-gate run <name> --request <file>`,
-  checks the fields and confirms in their terminal. Never run this,
-  `export-upload`, sign, or use their approval key yourself. A hardware
-  security key is safer than a software key. Only a checked gate record
+  or `siteworthy-gate care <site>`, checks the fields and confirms in
+  their terminal. Never run these, `export-upload`, sign, or use their
+  approval key yourself. A hardware security key is safer than a software
+  key. Only a checked gate record
   supplies a receipt. For an authorized record review, give any
   `siteworthy-gate chain` warning first. An uncertain result needs
   reconciliation under the original operation ID before any retry.

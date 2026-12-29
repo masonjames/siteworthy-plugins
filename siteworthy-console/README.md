@@ -34,6 +34,14 @@ that first read is still retrying lets it go: the read makes no further call
 and writes nothing, and the status line is next written by an overview read in
 the pane (a pane opened on another view leaves it until one).
 
+On a computer with no server set up, or with access not confirmed yet, the
+plugin's server offers only `console_open`. The console then asks that tool
+for the connection state alone, which opens nothing and never uses the network.
+A `siteworthy` plugin older than 0.29.0 refuses that question, so the console
+then asks with no arguments. The pane and the status line say it in plain words
+with a next step, and offer `r` to check again and `q` to close. When a read
+fails, the pane shows the plugin's own sentence about the cause.
+
 When only the containerd comparison was refused, a fresh inventory read
 still reports a collection failure. The terminal overview shows **Partial
 snapshot** with the age, observation time and remaining host facts when

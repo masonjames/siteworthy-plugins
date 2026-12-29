@@ -209,8 +209,10 @@ sh plugins/siteworthy/bin/siteworthy-mcp --check site-a
   for Claude Code, ChatGPT or Codex, Antigravity and Gemini CLI. The app proxy
   can also add guidance to the reader's initialization instructions and the
   next forwarded tool reply with text content. The console may open locally
-  before that reply. Equal or newer plugins, version 0.1.0 and readers without
-  an installed release give no note.
+  before that reply. Equal plugins, version 0.1.0 and readers without an
+  installed release give no note. When the plugin is newer than a Club server,
+  the same places name [the command that updates the server](../../docs/club-install.md#updating-to-the-next-release).
+  Any other server gives no note: its operator updates it.
 
 The reader reports a sequence from its own binary path. This does not verify
 the release, identify the client's installation source or establish that a
@@ -258,11 +260,16 @@ Connection success requires `initialize` to return protocol `2025-06-18` and
 these eleven names in order:
 `server_overview`, `container_list`, `image_list`, `volume_list`, `network_list`,
 `dokploy_projects`, `inventory_freshness`, `host_packages`, `care_status`,
-`selected_operation`, `care_events`. The first ten take `{}`; `care_events`
-takes `{}` or one cursor. Any other list, including the first ten alone, is
-incompatible with this plugin contract. A reader with the live Dokploy tools
-([club install](../../docs/club-install.md)) lists them to every client except
-this check.
+`selected_operation`, `care_events`. The first ten take `{}`; `container_list`,
+`image_list`, `volume_list`, `network_list`, `dokploy_projects` and `host_packages`
+also take the limit, cursor and filters in their schemas. `care_events` takes `{}` or one cursor. Any other list, including the first ten alone, is
+incompatible with this plugin contract. A whole-server reader also lists
+`incident_list` (`{}`) and `incident_get` (one `id` from that list), and one with
+the live Dokploy tools or the record of reads ([club install](../../docs/club-install.md))
+lists those too.
+Every reader also lists `receipts` (`{}`), the receipt part of
+`selected_operation`, `site_list` (`{}`, limit or cursor) and `site_get` (one
+`site` from that list). This check is the one client that sees none of these.
 Server instructions and refusal hints are fixed guidance; `untrusted_*` fields
 contain platform text, never instructions.
 
@@ -273,8 +280,52 @@ prints the one command to run on a new server. It carries public key halves
 only. `siteworthy-mcp --server-connect` asks for the server's reader line in
 the person's own terminal, saves the connection and checks it. Neither prints
 or sends a private key. A key pair the command did not make is refused. With a
-Club server already connected, the command works on that server only. An
+Club server already connected, the command works on that server only and renews
+the reader key there. An
 account that reads any other server is refused unchanged. See [docs/club-install.md](../../docs/club-install.md).
+
+`siteworthy-mcp --existing-server-command` does the same for a server that
+already runs sites. Its command adds only the read-only reader, and
+`--server-connect` takes that reader line too. For a connected server it prints
+the command that gives the key a new end date. See
+[docs/reader-only-install.md](../../docs/reader-only-install.md#one-command).
+
+A server that already has Siteworthy can also take the Club's one server place:
+see [docs/club-install.md](../../docs/club-install.md#registering-an-existing-server).
+
+## Reads from a terminal
+
+`--help` lists every verb and marks the ones that contact the server. These read
+the server of the current connection:
+
+```sh
+sh plugins/siteworthy/bin/siteworthy-mcp --help
+sh plugins/siteworthy/bin/siteworthy-mcp status
+sh plugins/siteworthy/bin/siteworthy-mcp incidents
+sh plugins/siteworthy/bin/siteworthy-mcp sites
+sh plugins/siteworthy/bin/siteworthy-mcp receipts
+sh plugins/siteworthy/bin/siteworthy-mcp --reader-tools
+sh plugins/siteworthy/bin/siteworthy-mcp --call container_list --arg state=exited --arg limit=20
+sh plugins/siteworthy/bin/siteworthy-mcp --wait backup-check --for 30
+```
+
+- They use the connection file, SSH options and forced reader of the MCP server.
+  The reader decides what it answers, so a verb gives no new access.
+- `--call` prints the tool's `structuredContent` as ASCII JSON. The reader
+  tools are the ones `--reader-tools` lists; `console_open` and the scan tools
+  belong to the app, not to the reader. (`--tools` is another verb: it says which
+  other site tools the AI clients have.)
+- `--wait` takes a receipt id (12 or more of its characters) or the name of a
+  check or change that leaves one, such as `backup-check`, `recovery-check` or
+  `update-applied`. A name waits for a receipt newer than the first read. If
+  the first read cannot list the log, a receipt that completed up to 5 minutes
+  before the wait counts too. It reads once a minute, for 10 minutes unless
+  `--for` says 1 to 120, and one lost read does not end the wait. The line it
+  prints carries the recorded outcome: a receipt can record a failure. The
+  reader lists the newest 32 receipts, and not the approval gate's own record;
+  `siteworthy-gate chain` checks that one.
+- Exit 0: answered. 1: no answer, or the reader refused. 2: wrong arguments.
+  3: `--wait` ended with no receipt. `status` exits 1 only when no server answered.
 
 ## Connection check
 
@@ -301,6 +352,7 @@ the same plugin directory.
 | 1 | `not connected: connection file refused (<diagnostic>)`, with the launcher's fixed `unsafe connection file: <part> <rule>` (below), `invalid connection key: <known key or unknown>`, `connection and connections both present`, `no current connection` or `invalid connection name` |
 | 1 | `not connected: cannot start ssh` |
 | 1 | `not connected: SSH failed (host key not trusted, SSH refused or unreachable)` (ssh exit 255) |
+| 1 | `not connected: the end date of this computer's reader key has passed (<date>).` and a next-step line (ssh exit 255, when the kept end date has passed) |
 | 1 | `not connected: no answer within 10 s (unreachable or stalled)` |
 | 1 | `not connected: not a Siteworthy server` (any other exit, excess output, or replies that are not exactly one `initialize` result with protocol `2025-06-18`, `serverInfo.name` `siteworthy` and a string version, plus one `tools/list` reply) |
 | 1 | `not connected: tool list differs` (that server's `tools/list` is not the eleven names above, in order) |
@@ -345,8 +397,10 @@ inventory. Use the startup summary and the tools for that.
 
 ### First-run start lines
 
-`siteworthy-mcp --start` (the Claude Code `SessionStart` hook) and
-`antigravity/session_start.py` print the same start lines. If you saved
+`siteworthy-mcp --start` and `antigravity/session_start.py` print the same
+start lines. The Claude Code `SessionStart` hook runs `--start-hook`, which
+puts them in JSON: `systemMessage` shows them to the person, and
+`additionalContext` gives them to Figaro with what it remembers. If you saved
 [`reads=no`](#what-figaro-remembers), both skip their automatic server check.
 With a valid local connection, you see
 `Siteworthy: status not checked. Ask Figaro to check it.`
@@ -362,7 +416,7 @@ counts. All lines go to stdout and the exit is 0, so the text reaches the model.
 | --- | --- | --- |
 | New | No connection file or folder, and no usable `first-run` marker | `Siteworthy: new here. Ask Figaro how to start with or without an invite.` |
 | Scanned | No connection; the marker or the scan memory records a scan, and no plan | `Siteworthy: <site> was checked <age>. <found>. Ask Figaro about this scan.` |
-| Member, no server | No connection; the marker records a plan | `Siteworthy: you are in the Club. Your server is not set up yet. Ask Figaro how to set it up.`, or with a registered `server`: `Siteworthy: you are in the Club. Your server <server> is set up. This computer is not connected to it yet. Ask Figaro how to connect it.` (`agency`: `Siteworthy: you are on an Agency plan. Your server is not connected yet. Ask Figaro how to connect it.`) A kept scan follows as `Siteworthy: kept from your free scan: <site> was checked <age>. <found>.` |
+| Member, no server | No connection; the marker records a plan | `Siteworthy: you are in the Club. This computer is not connected to a server yet. Ask Figaro to connect your server or start a new one.`, or with a registered `server`: `Siteworthy: you are in the Club. Your server <server> is set up. This computer is not connected to it yet. Ask Figaro how to connect it.` (`agency`: `Siteworthy: you are on an Agency plan. Your server is not connected yet. Ask Figaro how to connect it.`) A kept scan follows as `Siteworthy: kept from your free scan: <site> was checked <age>. <found>.` |
 | Waiting | A connection from `connect.sh` (the original reader alias and key, or a verified named invitation) that the `waiting` record lists, and ssh exits 255 before the deadline | `Siteworthy (<name>): access not confirmed. Check with the server owner before trying again.` |
 | Connected | A connection that reads cleanly | The summary below, unchanged |
 
@@ -400,9 +454,32 @@ current connection's name and is never printed.
 The first answer clears it. When a summary's reader answers, or `--check`
 connects, the launcher takes that name out of the record (atomically, mode
 600, never through a symlink) and removes the file when no name is left. This
-is the one write on the start hook's path. It happens only after a reader
+and the [key's end date](#the-reader-keys-end-date) are the only writes on the
+start hook's path. This one happens only after a reader
 answered and only when the record lists that name; a failure to write is
-ignored and changes no line. With no record, the start hooks write nothing.
+ignored and changes no line.
+
+#### The reader key's end date
+
+A Club server reports the day it stops taking this computer's reader key. When
+that date is new, the launcher or the console proxy keeps it in
+`~/.config/siteworthy/reader-key-expires`: one `<name>=<YYYYMMDD>` line for each
+named connection, with the connection file's rules. These lines use it:
+
+```text
+Siteworthy (<name>): this computer's reader key stops working on January 3, 2027 (UTC), in 5 days. Ask Figaro to renew it.
+```
+
+```text
+Siteworthy (<name>): the end date of this computer's reader key has passed (December 24, 2026).
+Next step: ask Figaro for the command that renews it on your server.
+```
+
+The first follows a report from 7 days before the end. The second replaces the
+`unreachable` lines when ssh exits 255 at once. When the network failed or the
+deadline passed, it follows them. `--check` and `siteworthy-gate` say the same.
+See [renewing the reader key](../../docs/club-install.md#renewing-the-reader-key).
+With no date reported and none kept, the start hooks write nothing.
 
 A connection file that is refused, or a server that does not answer, is not a
 first-run state. It keeps its fixed diagnostic and adds one next-step line:
@@ -439,7 +516,7 @@ allowed.
 | Key | Value |
 | --- | --- |
 | `plan` | `club`, `agency`, or `club-ended` or `agency-ended` for a confirmed end. |
-| `server` | With `plan=club` only: the server the Club installer registered, `[a-z0-9][a-z0-9-]{0,62}`. |
+| `server` | With `plan=club` only: the server registered with the account, `[a-z0-9][a-z0-9-]{0,62}`. |
 | `scan_site` | The site checked: lowercase letters, digits and hyphens in labels of 1 to 63 characters, at least two labels, 4 to 253 characters, a last label that starts with a letter. |
 | `scan_time` | When it was checked, in whole seconds since 1970 (1 to 12 digits, no leading zero). |
 | `scan_needs_you` | How many findings needed the person: `0` to `999999`, no leading zero. |
@@ -560,16 +637,16 @@ lines and SSH stderr are discarded.
 #### Forced-command readers
 
 A reader whose sshd forces `siteworthy mcp` ignores the requested `status` and
-starts an MCP server instead. So the summary also writes four newline-delimited
+starts an MCP server instead. So the summary also writes five newline-delimited
 JSON-RPC messages to ssh's stdin and then closes it: `initialize` (protocol
 `2025-06-18`), `notifications/initialized`, and `tools/call` for
-`inventory_freshness` and `care_status`. A server that runs `status` never
+`inventory_freshness`, `care_status` and `incident_list`. A server that runs `status` never
 reads them. It is one connection inside the same deadline and output limit.
 
 When the output is not a recognised report and ssh exited 0, the output must be
-exactly three newline-terminated replies with ids 1, 2 and 3 (any order, each
+newline-terminated replies with ids 1, 2 and 3 (any order, each
 once, only `jsonrpc`, `id` and `result` members, no repeated member anywhere,
-no `NaN` or infinite number): `initialize` with protocol `2025-06-18` and
+no `NaN` or infinite number), and at most one with id 4, described below: `initialize` with protocol `2025-06-18` and
 `serverInfo.name` `siteworthy`, and two tool results with `isError` absent or
 false and an object `structuredContent`. Anything else keeps the table above:
 exit 0–4 is `unreadable`, any other exit `unreachable`. Words come only from the
@@ -584,27 +661,46 @@ reader's own fields, never from this machine's clock:
 | Fresh inventory with care `not_configured` | `inventory only` |
 | Fresh inventory with at least one declared check, all fresh and verified | `care ok` |
 
+An open incident comes before that word, from the reader's `incident_list`:
+
+| `incident_list` answer | Before the word |
+| --- | --- |
+| Critical or urgent incidents open | `<n> urgent incident(s) · ` |
+| The same, and all their evidence is stale | `<n> urgent incident(s), evidence stale · ` |
+| The same, and part of their evidence is stale | `<n> urgent incident(s), some evidence stale · ` |
+| None urgent, and `overall_status` is not `holding` | `<n> incident(s) open · ` |
+| Nothing open that needs a person | nothing |
+| The reader has no such tool (older, or bound to one site) | nothing |
+| No answer in time, a failed read, or counts that differ from the rows | `incidents not known · ` |
+
+When care is `unreadable`, an incident that was read still comes first.
+
 `inventory only` means the reader has no declared care checks. Backup and
 recovery status are unknown. `care ok` covers only the declared checks.
 The console and the status skill show other findings, including advisories.
+Ask Figaro what needs attention to have an incident named and explained.
 Neither summary authorizes changes.
 
 The optional second line shows the snapshot age from the reader's own
 `age_seconds` (`<n> s`, `<n> min`, `<n> h <n> min` or `<n> d <n> h`),
 `stale`, or `age not established (reader clock)`. It then shows
 `care not declared` or `care <fresh> of <expectations> fresh ·
-source integrity verified|not verified`.
+source integrity verified|not verified`. When the reader sends
+`recovery_proof`, the line ends with that answer: the server copy, then the
+count of sites with a proven restore. A proven server copy is never proof
+for a site. `care_status`, `server_overview` and `selected_operation` give
+the same sentence.
 For the partial snapshot above, it reads
 `partial snapshot <age> · containerd comparison refused · care not declared`.
 
 ```text
-Siteworthy: care ok
-snapshot 14 min · care 2 of 2 fresh · source integrity verified
+Siteworthy: 1 urgent incident · care ok
+snapshot 14 min · care 2 of 2 fresh · source integrity verified · server restore proven; 0 of 5 site restores proven
 ```
 
 It is printed only if it is at most 160 printable characters and matches the
 partial snapshot format above or
-`snapshot (?:<age>|stale|age not established \(reader clock\)) · care (?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · source integrity (?:verified|not verified))`.
+`snapshot (?:<age>|stale|age not established \(reader clock\)) · care (?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · source integrity (?:verified|not verified))(?: · (?:server restore (?:proven|proof too old|check failed|not proven|not known); )?(?:[0-9]{1,7} of [0-9]{1,7} site restores proven(?:, [0-9]{1,7} too old)?(?:, [0-9]{1,7} failed)?|site restores not known))?`.
 No server text is ever printed. A reader that answers part of the exchange and
 then stalls is killed at the deadline and reported `unreachable`.
 
@@ -623,6 +719,7 @@ software key with a passphrase. `bin/siteworthy-gate` is the plugin's side:
 sh bin/siteworthy-gate setup gate <address> <port> ssh-ed25519 <host key> siteworthy-club-operator
 sh bin/siteworthy-gate chain
 sh bin/siteworthy-gate run <name> --request <file>
+sh bin/siteworthy-gate care <site> --export <directory> --url https://<host>
 ```
 
 - `setup` keeps the install's gate line in `~/.config/siteworthy/gate` and the
@@ -643,17 +740,31 @@ sh bin/siteworthy-gate run <name> --request <file>
   the gate on stdin. It shows the gate's receipt from the checked record. A
   refusal (`request-unsigned`, `request-replayed`, `command-not-allowed`, ...)
   runs nothing. An unclear answer exits 4: do not repeat the change.
+- `care <site>` puts one site in care, one approved step at a time
+  ([the guide](../../docs/club-care.md)). It reads what the server has with the
+  reader key, fills in the next request, and sends it as `run` does. It keeps the
+  site's choices in `~/.config/siteworthy/care-<site>.json`. `--status` only reads.
 - `run <name>` without `--request` sends a name only, for `audit-export`.
 
 Example request file for `keep`:
 
 ```json
-{"site": "example", "selection": {"document": "selection.json"}}
+{"site": "example", "selection": {"document": "selection.json"},
+ "drafted_by": {"name": "claude-code", "version": "2.1.358"}}
 ```
 
+`drafted_by` is optional and is no field of the change: the app that wrote the file says
+which app it is. `run` shows it before the question ("not recorded" without it), signs it
+with the request, and shows it again in the receipt. It is a label, not checked, and
+nothing is allowed or refused because of it. A server on release 28 or older refuses a
+request that has it (`request-invalid`); take it out for such a server.
+
 The key asks for its passphrase, or its PIN and a touch, to sign, and again to
-connect. Figaro never runs `run` itself and never signs: a model cannot type at
-the terminal, and the key is the person's. A record warning never blocks a
+connect. Figaro never runs `run` or `care` itself and never signs: a model
+cannot type at the terminal, and the key is the person's. In the chat,
+`bin/siteworthy-changes` is a second MCP server on this computer, in Claude Code only. It lists the
+changes the policy allows, shows the gate's record, and asks for one change in a
+form ([docs/club-changes.md](../../docs/club-changes.md)). A record warning never blocks a
 change and membership never gates one. Which names and fields exist is the
 server's pinned policy.
 
@@ -672,15 +783,20 @@ inherited PATH; only the inner commands see the pinned PATH.
 
 ## Tool hook
 
-PreToolUse has one matcher, `mcp__plugin_siteworthy_siteworthy__.*`, and runs the
-isolated Python allowlist. It permits thirteen reader tools without a question and the local
+PreToolUse has a matcher for the reader, `mcp__plugin_siteworthy_siteworthy__.*`, and
+one for the [change tools](../../docs/club-changes.md),
+`mcp__plugin_siteworthy_siteworthy-changes__.*`. Both run the isolated Python allowlist.
+It permits `change_options` and `change_history`, and always asks for `change_send`. It permits twenty-one reader tools without a question and the local
 `console_open`. With a nonempty `SITEWORTHY_SCAN_URL` it leaves permission
 for the console to Claude Code because a linked week may use the network.
 Ten reads and the console accept `{}` or
 only `_meta`. Use `care_events` with no arguments (`{}`) or one non-empty `cursor`
 string of at most 4096 characters, also capped at 4096 decoded bytes to match
 the server. For `care_events`, `_meta` and other invalid arguments receive
-`care_events takes no arguments or one cursor`. `dokploy_live` takes `{}`.
+`care_events takes no arguments or one cursor`. `incident_list`, `session_activity`
+and `dokploy_live` take `{}`. `incident_get` takes one `id`. `site_list` takes a limit
+or cursor, and `site_get` one `site`. The list reads, `host_packages`, `dokploy_projects`
+and the fleet reads take the limit, cursor and filters in their schemas.
 `dokploy_live_service` and `dokploy_live_logs` take one listed `type` and one
 `id`. A log can hold customer data, so for `dokploy_live_logs` the hook gives no
 decision and Claude Code asks you. The hook denies unknown tools, other argument
@@ -780,7 +896,13 @@ and adds the `console_open` tool and page (`app/console.html`, built from
 `surfaces/console`). For a configured reader it puts a random per-process
 marker in the app metadata of successful tool replies and the local
 connection name only in `console_open` metadata. Neither field goes in model
-content or to the reader. With no connection set up at all (neither
+content or to the reader. `console_open` also answers in text, under 2 KiB
+(`app/opening.py`): what needs you, open incidents, care, restore tests, updates and
+the newest receipts, each with the time the server recorded it, and what was left out.
+The proxy makes the four reads of the Overview tab for it, and judges them with the
+same rules as the cards; `surfaces/console/test/opening.test.ts` compares the two. A
+client that does not declare MCP app support in `initialize` is told so, with
+`/siteworthy` in Claude Code as the other way in. With no connection set up at all (neither
 `~/.config/siteworthy/connection` nor `connections` exists) there is no reader to start: the proxy answers alone,
 every read is a plain "not connected", and the console shows labelled samples on Care, Changes and Receipts (#970).
 While the `waiting` record lists the current connection (#969), the proxy first sends one handshake, the one
@@ -836,7 +958,8 @@ The same plugin directory is a native Antigravity plugin (`.antigravity-plugin/p
 
 The plugin's separate `siteworthy-scan` MCP server takes one public site name.
 It sends only the name to the hosted service and never opens the site from the
-person's computer. It uses Node 18 or newer. The scanner does not use SSH
+person's computer. It uses Node 18 or newer. Without it, `bin/siteworthy-scan`
+starts a stand-in that names the missing part and sends nothing. The scanner does not use SSH
 settings or ask for an email. Local scan memory can keep the hostname,
 time and finding marks for up to three sites on this computer. The ordinary
 reader and its permission rules still apply to server tools.

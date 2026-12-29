@@ -54,6 +54,15 @@ Separate backup age, off-server custody, matching restore and application
 checks. A backup cannot prove recovery. Neither a receipt nor a recorded
 pass establishes current readiness, completeness or independent verification.
 
+## Is recovery proven?
+
+Answer from `care_status.recovery_proof` when present. `server_overview`
+and `selected_operation` repeat it. Give its `sentence`, then each scope's
+`state`, `last_proven_at` and receipt. `server` covers the server copy
+only. Never use it as proof for a site: `sites.rows[]` answers per site.
+An expectation with `scope: "server-copy"` covers only that copy.
+Without `recovery_proof`, name the scope of each fact you report.
+
 ## Server and per-site backups
 
 Report `care_status.backup_inventory.server_backups` (server-level

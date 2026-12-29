@@ -6,8 +6,8 @@
       "env": {"SITEWORTHY_CLIENT": "antigravity"}
     },
     "siteworthy-scan": {
-      "command": "node",
-      "args": ["${PLUGIN_ROOT}/app/scan.mjs"]
+      "command": "sh",
+      "args": ["${PLUGIN_ROOT}/bin/siteworthy-scan"]
     }
   }
 }

@@ -4,8 +4,10 @@ A client that draws MCP apps (ChatGPT desktop) needs one tool that opens the con
 resource that is the console's page. The reader on the server has neither. This proxy starts
 the same reader the Claude plugin uses, pins that local selection across retries,
 and answers what the reader cannot: it adds `console_open`
-to the tool list, answers that tool, and serves the page. It makes no read of its own and
-adds no write.
+to the tool list, answers that tool, and serves the page. When the console opens, it makes
+the four reads of the Overview tab and answers with what those cards say, in text (opening.py,
+issue #1401), so a client that cannot draw the page still gets the answer. It makes no other read
+of its own on that reader and adds no write.
 
 With no connection set up at all (a person with no server yet), there is no reader to start. The
 proxy then answers alone: the console tool, the page, and a plain "not connected" to every read,
@@ -24,6 +26,7 @@ import json
 import os
 import re
 import selectors
+import shlex
 import signal
 import subprocess
 import sys
@@ -38,6 +41,9 @@ sys.dont_write_bytecode = True
 _SPEC = importlib.util.spec_from_file_location("siteworthy_summary", os.path.join(ROOT, "claude", "summary.py"))
 summary = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(summary)
+_SPEC = importlib.util.spec_from_file_location("siteworthy_opening", os.path.join(ROOT, "app", "opening.py"))
+opening = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(opening)
 URI = "ui://siteworthy/console"
 MIME = "text/html;profile=mcp-app"
 OPEN = "console_open"
@@ -54,8 +60,10 @@ TOOL = {
     "name": OPEN,
     "title": "Siteworthy",
     "description": "Open the Siteworthy console: this server's care, restore tests, updates and receipts as cards. "
-                   "Read-only. The console makes the reads itself.",
-    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+                   "Read-only. Answers with a short text summary of the cards, for a client that cannot draw them.",
+    "inputSchema": {"type": "object", "properties": {"connection_only": {
+        "type": "boolean", "description": "For the Claude Code pane: say only whether a server is connected, and open nothing."}},
+        "additionalProperties": False},
     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "icons": [{"src": ICON}],
     "_meta": {
@@ -96,6 +104,19 @@ OPENED = {
     "structuredContent": {"opened": True},
     "isError": False,
 }
+# How a client says that it draws MCP apps (the extension's own name, in `initialize`).
+APPS_EXTENSION = "io.modelcontextprotocol/ui"
+DRAWS = "The Siteworthy console is open. It is read-only."
+CANNOT_DRAW = ("This client cannot draw the console, so this text is the answer. "
+               "In Claude Code, /siteworthy opens the full view.")
+MAY_NOT_DRAW = ("This client did not say that it can draw the console. If no cards appear, this text is the answer. "
+                "In Claude Code, /siteworthy opens the full view.")
+# Seconds to wait for the summary's reads. The page asks console_open too, and gives it 5 seconds
+# before it reports no connection (host.ts readMember), so a client that draws waits less: one that
+# says so, or that has asked this proxy for the page. For any other, the text is the only answer.
+OPEN_WAIT = 10.0
+OPEN_WAIT_PAGE = 2.5
+NO_SUMMARY = "The summary could not be made. Ask for care_status or server_overview instead. Nothing is known from this reply."
 # Said only when this computer has no connection set up: the console then shows its samples.
 UNCONNECTED = {
     "content": [{"type": "text", "text": "The Siteworthy console is open. This computer is not connected to a server yet, so "
@@ -125,7 +146,9 @@ NOT_YET = {
 WAITING_INSTRUCTIONS = ("Siteworthy could not confirm access. Check with the server owner before trying again. "
                         "Never ask for keys or an invitation in chat. The console (console_open) shows labelled "
                         "samples of Care, Changes and Receipts for a made-up site.")
-UNREACHABLE = "Siteworthy could not connect to the server. Check the connection and access with the server owner."
+LAUNCHER = "sh " + shlex.quote(os.path.join(ROOT, "bin", "siteworthy-mcp"))
+CHECK = " To test the connection, run " + LAUNCHER + " --check on this computer."
+UNREACHABLE = "Siteworthy could not connect to the server. Check the connection and access with the server owner." + CHECK
 CHANGED = "The Siteworthy connection changed. Restart your client and open a new chat before reading again."
 INVALID = "Siteworthy cannot verify the local connection. Check the selected profile and file permissions, then restart the client."
 INVALID_RESULT = {"content": [{"type": "text", "text": INVALID}],
@@ -140,7 +163,8 @@ CONNECTIONS_META = "siteworthy/connections"
 SCOPES_META = "siteworthy/scopes"
 RESERVED_META = (CONNECTION, SESSION, CONNECTIONS_META, SCOPES_META)
 KNOWN_TOOLS = frozenset(summary.CHECK_TOOLS) | {
-    OPEN, FLEET, "fleet_summary", "fleet_drift", "dokploy_live", "dokploy_live_service", "dokploy_live_logs"}
+    OPEN, FLEET, "fleet_summary", "fleet_drift", "dokploy_live", "dokploy_live_service", "dokploy_live_logs",
+    "incident_list", "incident_get", "receipts", "site_list", "site_get", "session_activity"}
 # Delays (seconds) before each retry when the reader exits 255 before sending any byte.
 RETRY_BACKOFF = (0.5, 1.5)
 FLEET_OVERALL_TIMEOUT = 5.0
@@ -262,7 +286,13 @@ def console_tool():
                 description=TOOL["description"] + " Also checks the configured service for a separately linked week.")
 
 
-def console_result(base):
+def console_result(base, params):
+    arguments = params.get("arguments")
+    if isinstance(arguments, dict) and arguments.get("connection_only") is True:
+        # The pane asks this in the background, so it must never reach the network.
+        state = base["structuredContent"].get("connection")
+        return {"content": [{"type": "text", "text": "Connection state only. Nothing was opened or read."}],
+                "structuredContent": {"connection": state} if state else {}, "isError": False}
     # A default endpoint for explicit scans does not opt the console into week reads.
     if not os.environ.get("SITEWORTHY_SCAN_URL"):
         return base
@@ -274,6 +304,46 @@ def console_result(base):
                 structuredContent=dict(base["structuredContent"], week=week))
 
 
+def way_in(params):
+    """What console_open says first, from the client's own `initialize` params."""
+    params = params if isinstance(params, dict) else {}
+    capabilities, client = params.get("capabilities"), params.get("clientInfo")
+    extensions = capabilities.get("extensions") if isinstance(capabilities, dict) else None
+    if isinstance(extensions, dict) and isinstance(extensions.get(APPS_EXTENSION), dict):
+        return DRAWS
+    return CANNOT_DRAW if isinstance(client, dict) and client.get("name") == "claude-code" else MAY_NOT_DRAW
+
+
+def said(result, text):
+    """`result` answering with `text`, also in the structured half: some clients pass on only that."""
+    return dict(result, content=[{"type": "text", "text": text}],
+                structuredContent=dict(result["structuredContent"], summary=text))
+
+
+def opens(message):
+    """Whether a message asks to open the console, not only for the connection state."""
+    if not isinstance(message, dict) or "id" not in message or message.get("method") != "tools/call":
+        return False
+    params = message.get("params")
+    if not isinstance(params, dict) or params.get("name") != OPEN:
+        return False
+    arguments = params.get("arguments")
+    return not (isinstance(arguments, dict) and arguments.get("connection_only") is True)
+
+
+def saved_read(name, message, brief=True):
+    """One reader reply as the console page takes it (host.ts payload): the data, or why there is none."""
+    result = message.get("result") if isinstance(message, dict) else None
+    if name == "server_overview" and brief and compact_overview(result):
+        bound_overview(message)
+    result = message.get("result") if isinstance(message, dict) else None
+    data = result.get("structuredContent") if isinstance(result, dict) else None
+    if isinstance(data, dict) and not result.get("isError"):
+        return {"status": "ok", "data": data}
+    limited = opening.size_limit_reason(data) if name == "server_overview" else None
+    return {"status": "failed", "reason": limited or f"{name} did not return its payload."}
+
+
 def local(message, read_page=page):
     """The reply this proxy gives itself, or None when the message is the reader's to answer."""
     if not isinstance(message, dict) or "id" not in message:
@@ -281,7 +351,7 @@ def local(message, read_page=page):
     method, params = message.get("method"), message.get("params")
     params = params if isinstance(params, dict) else {}
     if method == "tools/call" and params.get("name") == OPEN:
-        return {"result": console_result(OPENED)}
+        return {"result": console_result(OPENED, params)}
     if method == "resources/list":
         return {"result": {"resources": [RESOURCE]}}
     if method == "resources/templates/list":
@@ -326,7 +396,7 @@ def alone(message, read_page=page, connection="none"):
     method, params = message["method"], message.get("params")
     params = params if isinstance(params, dict) else {}
     if method == "tools/call":
-        return {"result": console_result(opened) if params.get("name") == OPEN and connection != "invalid" else not_read}
+        return {"result": console_result(opened, params) if params.get("name") == OPEN and connection != "invalid" else not_read}
     reply = local(message, read_page)
     if reply is not None:
         return reply
@@ -345,9 +415,15 @@ def alone(message, read_page=page, connection="none"):
 
 def serve_alone(source, sink, read_page=page, connection="none"):
     """Answer every request with no reader, until `source` ends. Returns the exit status."""
+    way = DRAWS
     for line in source:
         message = parse(line)
         reply = alone(message, read_page, connection)
+        if isinstance(message, dict) and message.get("method") == "initialize":
+            way = way_in(message.get("params"))
+        elif way != DRAWS and opens(message) and not reply["result"].get("isError"):
+            text = reply["result"]["content"][0]["text"].removeprefix("The Siteworthy console is open. ")
+            reply = {"result": said(reply["result"], way + " " + text)}
         if reply is not None:
             sink.write((json.dumps({"jsonrpc": "2.0", "id": message["id"], **reply}, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8", "replace"))
             sink.flush()
@@ -376,10 +452,12 @@ def unreachable_tools(reason=UNREACHABLE):
 
 
 CONNECTION_ERRORS = {
-    "timeout": "The server connection timed out. Check your network and VPN before trying again.",
-    "host-key-or-auth-refused": "SSH refused the host identity or sign-in. Ask the server owner to verify access. Keep the existing host key.",
-    "network-unreachable": "The network route is unavailable. Check your network and Tailscale connection.",
-    "config-invalid": "SSH could not use its configuration. Ask the server owner to check your setup.",
+    "timeout": "The server connection timed out. Check your network and VPN before trying again." + CHECK,
+    "host-key-or-auth-refused": "SSH refused the host identity or sign-in. Ask the server owner to verify access. Keep the existing host key." + CHECK,
+    "network-unreachable": "The network route is unavailable. Check your network and Tailscale connection." + CHECK,
+    "config-invalid": "SSH could not use its configuration. Ask the server owner to check your setup." + CHECK,
+    "key-date-passed": ("The end date of this computer's reader key has passed. Do not treat this as a network fault. "
+                        "Renew the key: run " + LAUNCHER + " --server-command on this computer, then run the command it prints on the server. Keep the existing host key."),
     "unknown": UNREACHABLE,
 }
 
@@ -456,17 +534,31 @@ def frame(message):
     return (json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8", "replace")
 
 
+# Ask for a small answer to a read with no arguments. Older readers ignore it.
+BRIEF_META = {
+    "server_overview": ("siteworthy/overview", "brief-v1"),
+    "host_packages": ("siteworthy/host_packages", "summary-v1"),
+}
+# The reader's fixed refusal of list arguments: the tool, then its accepted values.
+LIST_HINT = re.compile(r"(?:container_list|image_list|volume_list|network_list|host_packages|dokploy_projects|fleet_summary|fleet_drift|site_list) takes limit "
+                       r"\(0 to 100\)[a-z0-9_ ,()-]{0,400}\. All are optional\. Approval claims are not inputs\.")
+
+
 def request_brief(message):
     """Presentation only. Send no new arguments, reads, or connection data."""
     if not isinstance(message, dict) or "id" not in message or message.get("method") != "tools/call":
         return False
     params = message.get("params")
-    if not isinstance(params, dict) or params.get("name") != "server_overview" or params.get("arguments", {}) != {}:
+    if not isinstance(params, dict) or params.get("arguments", {}) != {}:
+        return False
+    name = params.get("name")
+    if not isinstance(name, str) or name not in BRIEF_META:
         return False
     meta = params.setdefault("_meta", {})
     if not isinstance(meta, dict):
         return False
-    meta["siteworthy/overview"] = "brief-v1"
+    key, value = BRIEF_META[name]
+    meta[key] = value
     return True
 
 
@@ -494,6 +586,41 @@ def _compact_summary_section(section, list_fields):
     return compacted
 
 
+def _compact_diagnosis(data):
+    """Drop the coverage gaps, counted, and cut each incident row to its id,
+    severity, confidence, title and stale evidence. Never drop a row: an urgent finding is
+    not traded for room. The console refuses a row without untrusted_summary."""
+    section = data.get("sre_diagnosis")
+    if not isinstance(section, dict):
+        return False
+    changed = False
+    gaps = section.get("coverage_gaps")
+    if isinstance(gaps, list) and gaps:
+        omitted = section.get("coverage_gaps_omitted")
+        section["coverage_gaps"] = []
+        section["coverage_gaps_omitted"] = len(gaps) + (omitted if type(omitted) is int else 0)
+        changed = True
+    rows = section.get("incidents")
+    if isinstance(rows, list):
+        kept = [{**{k: row[k] for k in ("id", "severity", "confidence", "title", "evidence") if k in row}, "untrusted_summary": ""}
+                if isinstance(row, dict) else row for row in rows]
+        if kept != rows:
+            section["incidents"] = kept
+            changed = True
+    if changed:
+        section["brief_compacted"] = True
+    return changed
+
+
+def _open_incidents(section):
+    """The smallest form of a diagnosis: the id, severity, title and stale
+    evidence of each incident. None when it cannot name every incident the section counts."""
+    rows = section.get("incidents")
+    if not isinstance(rows, list) or section.get("incidents_omitted") or not all(isinstance(row, dict) for row in rows):
+        return None
+    return [{k: row[k] for k in ("id", "severity", "title", "evidence") if k in row} for row in rows]
+
+
 def limited_overview(message):
     """Keep the reader's failure and add whole groups in priority order.
     The reader cannot know the final ID, session or local upgrade note."""
@@ -501,7 +628,8 @@ def limited_overview(message):
     data = result["structuredContent"]
     block = result["content"][-1]
     result["isError"] = True
-    warning = "Incomplete overview. Urgent warnings may not fit. Ask the operator for the full overview."
+    warning = ("Incomplete overview. Report every listed incident first. Other urgent warnings may not fit. "
+               "Ask the operator for the full overview.")
     limited = {"overview_detail": "size-limit", "message": warning}
     result["structuredContent"] = limited
     if data.get("overview_detail") == "size-limit" and isinstance(data.get("message"), str):
@@ -520,8 +648,8 @@ def limited_overview(message):
     ):
         if isinstance(data.get(key), dict):
             data[key] = {k: v for k, v in data[key].items() if k not in detail}
+    _compact_diagnosis(data)
     for key, list_fields in (
-        ("sre_diagnosis", ("incidents", "coverage_gaps")),
         ("care_cost", ("upcoming_renewals",)),
         ("wp_fleet", ("sites",)),
         ("stack_updates", ("recent_updates", "pending_queue", "cooldown_queue")),
@@ -531,16 +659,17 @@ def limited_overview(message):
             _compact_summary_section(section, list_fields)
             data[key] = section
     for group in (
-        ("reader_message",), ("notice", "observed_at", "reader_clock_status"),
+        ("sre_diagnosis",), ("open_incidents",),
+        ("reader_message",), ("notice", "observed_at", "stale_sources", "oldest_source", "reader_clock_status"),
         ("server_label", "site_label", "boundary"), ("reboot_status", "reboot_status_reason"),
-        ("webroot_check",), ("exposure",), ("care_status",),
+        ("webroot_check",), ("exposure",), ("care_status",), ("recovery_proof",),
         ("package_counts_valid", "pending_security_packages_known", "package_summary"),
         ("failures", "failures_omitted"), ("care_attention",), ("host",),
         ("advisory",), ("maintenance_case",), ("plugin_update", "plugin_update_approval"),
         ("security_offers",), ("receipt_log", "maintenance", "local_recovery", "supplied_signed_recovery"),
         ("reader_version", "reader_version_known", "runtime_observation_stale"),
         ("dokploy_projects_known", "dokploy_view", "dokploy_coverage", "counts"),
-        ("sre_diagnosis",), ("care_cost",), ("wp_fleet",), ("stack_updates",), ("sites",),
+        ("care_cost",), ("wp_fleet",), ("stack_updates",), ("sites",),
     ):
         additions = {k: data[k] for k in group if k in data}
         if not additions:
@@ -598,6 +727,7 @@ def bound_overview(message):
         ("updater_policy", ("periodic_declarations", "untrusted_allowed_origins", "untrusted_origins_pattern")),
         ("care_source", ("references",)),
         ("care_expectations", ("source", "next_action")),
+        ("recovery_proof", ("server", "sites")),  # the sentence states each on its own
         ("plugin_update", ("candidate_artifact_digest", "recovery_evidence_digest")),
         ("plugin_update_approval", ("risk", "notice")),
     ):
@@ -620,14 +750,20 @@ def bound_overview(message):
         if isinstance(section, dict) and section.get("known") is True:
             for field in fields:
                 section.pop(field, None)
+    # A section which saw nothing and failed at nothing reads the same when
+    # it is missing: not known.
+    network = data.get("tailscale_evidence")
+    if (isinstance(network, dict) and network.get("failures") == [] and network.get("preferences_known") is False
+            and isinstance(network.get("prior_service_observation"), dict)
+            and network["prior_service_observation"].get("known") is False):
+        del data["tailscale_evidence"]
     data["overview_detail"] = "See care_status, selected_operation. Package and timer detail via host_packages on request."
     block["text"] = overview_text(data)
     if len(frame(message)) <= OVERVIEW_LIMIT:
         return
     # Preserve compact sre_diagnosis, care_cost, wp_fleet and stack_updates summaries before dropping into size-limit error.
-    trimmed_summaries = False
+    trimmed_summaries = _compact_diagnosis(data)
     for key, list_fields in (
-        ("sre_diagnosis", ("incidents", "coverage_gaps")),
         ("care_cost", ("upcoming_renewals",)),
         ("wp_fleet", ("sites",)),
         ("stack_updates", ("recent_updates", "pending_queue", "cooldown_queue")),
@@ -659,15 +795,21 @@ def bound_overview(message):
                 section["brief_compacted"] = orig_compacted
             else:
                 section.pop("brief_compacted", None)
-    # sre_diagnosis is derived from observations already kept in server_overview;
-    # omit it with an explicit marker before dropping into a size-limit error.
-    if isinstance(data.get("sre_diagnosis"), dict):
-        saved_sre = data.pop("sre_diagnosis")
+    # Except for its incidents, sre_diagnosis is derived from observations
+    # already kept in server_overview. Reduce it to them, with an explicit
+    # marker, before dropping into a size-limit error.
+    saved_sre = data.get("sre_diagnosis")
+    incidents = _open_incidents(saved_sre) if isinstance(saved_sre, dict) else None
+    if incidents is not None:
+        del data["sre_diagnosis"]
         data["sre_diagnosis_omitted"] = True
+        if incidents:
+            data["open_incidents"] = incidents
         block["text"] = overview_text(data)
         if len(frame(message)) <= OVERVIEW_LIMIT:
             return
-        data.pop("sre_diagnosis_omitted", None)
+        del data["sre_diagnosis_omitted"]
+        data.pop("open_incidents", None)
         data["sre_diagnosis"] = saved_sre
     limited_overview(message)
 
@@ -716,8 +858,12 @@ def compact_overview(result):
     data["notice"] += (" Saved evidence only. No live health, eligibility or authority implied."
                        " Keep cited advisory links and licence notices.")
     text = overview_text(data)
-    if len(text.encode("utf-8")) >= 11 * 1024 and _compact_summary_section(
-            data.get("sre_diagnosis"), ("incidents", "coverage_gaps")):
+    oldest = data.get("oldest_source")
+    if len(text.encode("utf-8")) >= 11 * 1024 and isinstance(oldest, dict) and oldest.get("source") == "inventory":
+        # observed_at already dates the inventory. An older source keeps its date.
+        del data["oldest_source"]
+        text = overview_text(data)
+    if len(text.encode("utf-8")) >= 11 * 1024 and _compact_diagnosis(data):
         text = overview_text(data)
     block["text"] = text
     return True
@@ -739,22 +885,27 @@ CURRENT_TOUR = (
 )
 
 
-def patched(method, message, notice=None):
+def patched(method, message, notice=None, argv=()):
     """The reader's own reply to `initialize` or `tools/list`, with the console added.
 
     When the reader reports an installed release newer than this plugin, `notice`
-    (a dict kept for the session) takes the "older than the server" note: it is
+    (a dict kept for the session) takes the "older than the server" note. When a
+    Club server, named by `argv`, is the older one, it takes that note. The note is
     added to the initialize instructions and put first in the next tool answer,
     once, so Figaro can tell the member how to update."""
     error = message.get("error")
     if method == "tools/call" and isinstance(error, dict) and error.get("code") == -32602:
         data = error.get("data")
         hint = data.get("hint") if isinstance(data, dict) else None
+        if isinstance(hint, str) and LIST_HINT.fullmatch(hint):
+            return {"jsonrpc": "2.0", "id": message["id"], "result": {
+                "isError": True, "content": [{"type": "text", "text": hint}]}}
         # Only translate known argument refusals. Unknown tools and malformed
         # protocol requests remain JSON-RPC errors, never untrusted instructions.
         if hint in ("no tool takes arguments; send an empty arguments object; approval claims are not inputs",
                     "Send {} or exactly one bounded opaque cursor to care_events; scope is selected at startup."):
-            text = ("Send {} for this read. Approval claims are not inputs." if hint.startswith("no tool")
+            text = ("Send {} for this read. Approval claims are not inputs. If this was host_packages, the server has "
+                    "an older reader: use security_offers in server_overview, because its whole reply is very large." if hint.startswith("no tool")
                     else "Send {} or one opaque cursor to care_events. The connection selects the scope.")
             return {"jsonrpc": "2.0", "id": message["id"], "result": {
                 "isError": True, "content": [{"type": "text", "text": text}]}}
@@ -767,7 +918,14 @@ def patched(method, message, notice=None):
             capabilities.setdefault("resources", {})
         if isinstance(result.get("instructions"), str):
             result["instructions"] = result["instructions"].replace(OLD_TOUR, CURRENT_TOUR, 1)
-        note = summary.older_note(summary.meta_release(result), update_command())
+        key_end = summary.meta_key_day(result)
+        if notice is not None:
+            summary.keep_key_day(notice.get("connection"), key_end)
+        warning = summary.key_warning(key_end)
+        release = summary.meta_release(result)
+        note = "\n\n".join(filter(None, (
+            summary.older_note(release, update_command()) or summary.behind_note(release, argv),
+            warning and "Siteworthy: " + warning)))
         if note and notice is not None:
             notice["note"] = note
             if isinstance(result.get("instructions"), str):
@@ -1516,6 +1674,28 @@ def _extract_backups(care_data):
     )
 
 
+def _stale_sources(replies):
+    """The stale sources one entry's replies name, and whether that covers every
+    saved source. Only these two tools read them all: without a usable answer from
+    one, the names are what is known, and no names is None, never "none stale"."""
+    names, complete = set(), False
+    for tool in FLEET_TOOLS:
+        reply = replies.get(tool)
+        named = reply.get("stale_sources") if isinstance(reply, dict) else None
+        if not isinstance(named, list):
+            continue
+        usable = [source for source in named[:32]
+                  if isinstance(source, str) and re.fullmatch(r"[a-z_]{1,64}", source)]
+        names.update(usable)
+        if tool in ("inventory_freshness", "server_overview") and len(usable) == len(named):
+            complete = True
+    # An older reader names nothing, but still judges its own snapshot.
+    freshness = replies.get("inventory_freshness")
+    if isinstance(freshness, dict) and freshness.get("stale") is True:
+        names.add("inventory")
+    return sorted(names) if names or complete else None, complete
+
+
 def summarize_connection(meta, replies, failure):
     """Build a bounded, safe fleet summary entry for one connection.
     Never exposes hostnames, IPs, SSH keys, or secrets."""
@@ -1527,6 +1707,8 @@ def summarize_connection(meta, replies, failure):
         "status": failure if failure is not None else "partial",
         "observed_at": None,
         "age_seconds": None,
+        "stale_sources": None,
+        "stale_sources_complete": False,
         "untrusted_os": None,
         "untrusted_os_version": None,
         "containers_count": None,
@@ -1549,6 +1731,7 @@ def summarize_connection(meta, replies, failure):
     container_data = replies.get("container_list")
     care_data = replies.get("care_status")
     dokploy_data = replies.get("dokploy_projects")
+    entry["stale_sources"], entry["stale_sources_complete"] = _stale_sources(replies)
 
     if isinstance(freshness, dict):
         entry["observed_at"] = _safe_str(freshness.get("observed_at"), 64)
@@ -1689,11 +1872,15 @@ def fleet_overview_result(params, pin=None, stop_event=None):
         "pending_updates": sum(c["pending_updates"] for c in connections if type(c["pending_updates"]) is int),
         "security_updates": sum(c["security_updates"] for c in connections if type(c["security_updates"]) is int),
     }
+    stale_sources = sorted({source for c in connections for source in c["stale_sources"] or ()})
+    stale_complete = bool(connections) and not omitted_connections and all(c["stale_sources_complete"] for c in connections)
     payload = {
         "owner_only_notice": OWNER_ONLY_NOTICE,
         "scope": scope_label,
         "connections": connections,
         "omitted_connections": omitted_connections,
+        "stale_sources": stale_sources if stale_sources or stale_complete else None,
+        "stale_sources_complete": stale_complete,
         "totals": totals,
     }
     dokploy_apps_omitted = sum(c.get("dokploy_apps_omitted", 0) for c in connections)
@@ -1763,11 +1950,17 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
     pending = []
     source_done = False
     waiting = {}
-    notice = {}
+    notice = {"connection": pin.name if pin is not None else None}
     terminated = threading.Event()
     source_eof = threading.Event()
     requests_done = threading.Event()
     drained = threading.Event()
+    way = None  # What the client's `initialize` says about drawing the console.
+    opening_replies = {}  # The summary's own requests to the reader: id -> (tool, reads, done).
+    opening_idle = threading.Event()
+    opening_idle.set()
+    openings = 0
+    reader_over = threading.Event()  # The reader ended for good: nothing more will be answered.
     local_inflight = 0
     local_idle = threading.Event()
     local_idle.set()
@@ -1804,14 +1997,99 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                 return False
         return True
 
+    def open_reads(deadline):
+        """Ask the reader for the summary's reads. Returns them, or None when it cannot be reached."""
+        reads = {name: {"status": "failed", "reason": "no answer in time"} for name in opening.READS}
+        while not terminated.is_set():
+            with state_lock:
+                state = mode
+            if state == "unreachable":
+                return None
+            if state == "connected" or reader_over.is_set() or time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
+        if state != "connected":
+            return reads
+        done = {name: threading.Event() for name in opening.READS}
+        batch = []
+        for name in opening.READS:
+            ident = f"siteworthy-open-{os.urandom(8).hex()}"
+            message = {"jsonrpc": "2.0", "id": ident, "method": "tools/call", "params": {"name": name, "arguments": {}}}
+            if brief:
+                request_brief(message)
+            batch.append((ident, name, frame(message)))
+        with stdin_lock:
+            with state_lock:
+                target = current_reader
+                # An entry stays until its reply comes, however late: the host never asked for it.
+                opening_replies.update({ident: (name, reads, done[name]) for ident, name, _ in batch})
+            try:
+                for _, _, raw in batch:
+                    target.stdin.write(raw)
+                target.stdin.flush()
+            except (AttributeError, OSError, ValueError):
+                return reads
+        for event in done.values():
+            while not event.is_set() and not terminated.is_set() and not reader_over.is_set() and time.monotonic() < deadline:
+                event.wait(min(0.1, max(0.0, deadline - time.monotonic())))
+        with state_lock:
+            return dict(reads)
+
+    def dispatch_open(message, first, draws):
+        nonlocal openings, local_inflight
+        try:
+            # The linked week uses the network: check it beside the reads, so neither waits for the other.
+            week = concurrent.futures.Future()
+
+            def check_week():
+                try:
+                    week.set_result(console_result(OPENED, message["params"]))
+                except Exception:
+                    week.set_result(OPENED)
+
+            threading.Thread(target=check_week, daemon=True).start()
+            reads = open_reads(time.monotonic() + (OPEN_WAIT_PAGE if draws else OPEN_WAIT))
+            result = week.result()
+            if pin is not None and pin.changed():
+                result = changed_result()
+            elif reads is None:
+                reply = unreachable_reply(message, read_page, failure=failure)
+                result = reply["result"]
+            else:
+                try:
+                    text = opening.text(reads, first)
+                except Exception:  # A reply no rule foresaw costs the summary, never the session.
+                    text = first + "\n" + NO_SUMMARY
+                if "week" in result["structuredContent"]:
+                    text += "\nA separate check for your linked week was attempted."
+                result = said(result, text)
+                if pin is not None:
+                    result = pin.opened(result)
+            if not terminated.is_set():
+                send({"jsonrpc": "2.0", "id": message["id"], "result": result})
+        except Exception:
+            failed.append(True)
+            terminated.set()
+        finally:
+            with state_lock:
+                openings -= 1
+                local_inflight -= 1
+                if openings == 0:
+                    opening_idle.set()
+                if local_inflight == 0:
+                    local_idle.set()
+
     def requests():
-        nonlocal source_done, local_inflight
+        nonlocal source_done, local_inflight, openings, way
+        page_asked = False
         try:
             for line in source:
                 if terminated.is_set():
                     break
                 message = parse(line)
                 raw = line if line.endswith(b"\n") else line + b"\n"
+                if isinstance(message, dict) and message.get("method") == "initialize":
+                    way = way_in(message.get("params"))
                 with state_lock:
                     is_unreachable = (mode == "unreachable")
                 if is_unreachable:
@@ -1850,8 +2128,18 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
 
                     threading.Thread(target=dispatch_fleet, daemon=True).start()
                     continue
+                # A reader answers a tool call only after `initialize`; without one there is nothing to sum up.
+                if way is not None and opens(message):
+                    with state_lock:
+                        openings += 1
+                        local_inflight += 1
+                        opening_idle.clear()
+                        local_idle.clear()
+                    threading.Thread(target=dispatch_open, args=(message, way, way == DRAWS or page_asked), daemon=True).start()
+                    continue
                 reply = local(message, read_page)
                 if reply is not None:
+                    page_asked = page_asked or message.get("method") == "resources/read"
                     if pin is not None and message.get("method") == "tools/call":
                         reply = {"result": changed_result() if pin.changed() else pin.opened(reply["result"])}
                     try:
@@ -1900,6 +2188,10 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
         except Exception:  # A closed pipe on the host side.
             pass
         finally:
+            # The summary's reads need the reader's input for a moment more.
+            input_deadline = time.monotonic() + patience
+            while not terminated.is_set() and not opening_idle.is_set() and time.monotonic() < input_deadline:
+                opening_idle.wait(0.1)
             with stdin_lock:
                 with state_lock:
                     source_done = True
@@ -1965,7 +2257,7 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                                         mode = "connected"
                                         pending.clear()
                                         first_connect = True
-                                    has_waiting = bool(waiting)
+                                    has_waiting = bool(waiting or opening_replies)
                                 if first_connect and pin is not None and pin.name:
                                     try:
                                         summary.accepted(pin.name)
@@ -1978,7 +2270,19 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                                 # Only a reply is matched to a request: a request of the reader's own may reuse an id.
                                 key = json.dumps(message.get("id")) if isinstance(message, dict) and "id" in message and "method" not in message else None
                                 with state_lock:
-                                    method, overview = waiting.pop(key, (None, False))
+                                    asked = opening_replies.pop(message["id"], None) if key and isinstance(message["id"], str) else None
+                                    method, overview = (None, False) if asked else waiting.pop(key, (None, False))
+                                if asked:
+                                    # The proxy's own read: it goes into the summary, never to the host.
+                                    name, reads, done = asked
+                                    try:
+                                        read = saved_read(name, message, brief)
+                                    except Exception:
+                                        read = {"status": "failed", "reason": f"{name} did not return its payload."}
+                                    with state_lock:
+                                        reads[name] = read
+                                    done.set()
+                                    continue
                                 if pin is not None:
                                     if not isinstance(message, dict):
                                         continue
@@ -2009,7 +2313,7 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                                 else:
                                     bound = brief and overview and compact_overview(message.get("result"))
                                     with state_lock:
-                                        patched_reply = patched(method, message, notice)
+                                        patched_reply = patched(method, message, notice, argv)
                                     if bound:
                                         bound_overview(patched_reply)
                                     send(patched_reply)
@@ -2091,6 +2395,7 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
             with state_lock:
                 got_output = saw_output[0]
             if got_output or status != 255:
+                reader_over.set()
                 wait_deadline = time.monotonic() + patience
                 while not terminated.is_set() and not local_idle.is_set():
                     remaining = wait_deadline - time.monotonic()
@@ -2119,6 +2424,9 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
             break
 
         # Retries exhausted or the pinned selection changed: stay up and answer cleanly.
+        if failure in ("host-key-or-auth-refused", "unknown") and pin is not None \
+                and not pin.changed() and summary.key_passed(pin.name):
+            failure = "key-date-passed"
         with state_lock:
             mode = "unreachable"
             current_reader = None

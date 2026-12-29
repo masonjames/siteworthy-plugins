@@ -22,6 +22,8 @@ ADDRESS = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 KEY = re.compile(rb"ssh-ed25519 [A-Za-z0-9+/]{68}")
 ED25519 = b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"
 HOST = "siteworthy-agency-reader"
+# The account a member connects to: a Club install, or the reader on an existing server.
+CLUB_ACCOUNTS = ("siteworthy-club-reader", "siteworthy-reader-only")
 COLLISION = "the reader's files differ or are incomplete. Leave them in place and ask for a distinct server name"
 BAD_WAIT = "~/.config/siteworthy/waiting is not a file this script wrote; move it away first"
 
@@ -311,12 +313,14 @@ Host {self.host}
         require(not present(self.config / "connection"),
                 "this computer has a single connection file; move it to ~/.config/siteworthy/connections/<name> first")
         files = self.render(address, port, host_key.encode())
-        club = any(site.endswith(":siteworthy-club-reader") for site in sites)
+        # Only --use-club-key and --server-connect save an unnamed reader-only account.
+        club = any(site.endswith(":siteworthy-club-reader") for site in sites) or action == "club"
         existing = any(present(path) for path in files)
-        if club or action == "club":
+        if club:
             # The Club installer enrolls this dedicated pair before creating
             # its host key. Never infer permission to reuse a loose pair.
-            require(club and not self.server and len(sites) == 1 and action in ("club", "setup")
+            require(not self.server and len(sites) == 1 and action in ("club", "setup")
+                    and sites[0].partition(":")[2] in CLUB_ACCOUNTS
                     and club_address(address) and int(port) >= 1024
                     and port != "3000" and base64.b64decode(host_key.split()[1], validate=True).startswith(ED25519),
                     "use the verified two-line Club invitation")

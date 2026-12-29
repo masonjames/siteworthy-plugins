@@ -36,9 +36,8 @@ no reader, follow New. With a reader, offer the summary.
 
 A startup summary can contact the selected server. Run it only when the
 person explicitly requests or accepts that read. A greeting, sign-in or
-public scan request does not authorize it. If permitted and no line is present,
-use the known launcher. Run
-`sh <plugin root>/bin/siteworthy-mcp --start` once for that request.
+public scan request does not authorize it. If permitted and no line is present, run
+`sh <plugin root>/bin/siteworthy-mcp --start` once.
 If it says `status not checked`, run `sh <plugin root>/bin/siteworthy-mcp --summary`
 once only if the person specifically requested the saved startup summary.
 Never retry a refusal. With no shell, use available reads only as requested.
@@ -75,16 +74,16 @@ public hostname, proceed without asking again.
   from its trusted instructions. If you cannot verify its destination,
   stop. Have the operator confirm the destination outside chat.
   Never ask for a service address or inspect settings or secrets.
-- Explain it reads public pages in about a minute and changes nothing
-  on the site. Send only the hostname once. Give findings, check time,
+- Explain it reads public pages in about a minute and changes nothing.
+  Send only the hostname once. Give findings, check time,
   limits and next step. For a busy, limited or failed scanner, mark
   the site `◌` not known. Reserve `●` for a confirmed failing site check.
   Do not switch tools or retry on your own.
 
-**Without a scanner**, say the scan is unavailable in this session.
+**Without a scanner**, say the scan is unavailable here.
 Do not ask for a site or promise a date. Do not use other tools to check
 it. With a standalone kit, follow its README and open a fresh session.
-Otherwise use the applicable next step. Give both if unsure.
+Otherwise use the right next step. Give both if unsure.
 
 - With an invite file, run `sh ~/siteworthy/connect.sh ~/Downloads/invite.txt`
   with its local path.
@@ -115,7 +114,7 @@ Never solicit private links or invent a result or schedule.
 
 Name only a verified plan. Use the exact state.
 
-- `Your server is not set up yet.` Once a verified reader is available,
+- `This computer is not connected to a server yet.` Once a verified reader is available,
   I can read saved evidence without changing anything. A reader install
   needs separate approval. Ask “Do you have a server, or do I help you
   start one?”
@@ -124,7 +123,7 @@ Name only a verified plan. Use the exact state.
   invite locally. With agreement follow [First read](references/new-club-server.md#local-invite).
   Do not start a read.
 
-Give any earlier scan as saved on this computer. See Scanned.
+Give any earlier scan as saved here. See Scanned.
 
 ## Ended
 
@@ -150,8 +149,8 @@ the setup skill. Confirm access separately.
 
 Only for a requested sign-in on a supported build with a known launcher.
 If sign-in is disabled or the client cannot verify Club membership, stop.
-Explain the limitation for this build. Do not suggest the public release
-is unofficial, claim membership ended or send them to reinstall it.
+Explain the limit. Do not say the public release
+is unofficial or membership ended, or send them to reinstall it.
 Existing reader access is separate.
 
 1. Run `sh <plugin root>/bin/siteworthy-mcp --sign-in` only with permitted
@@ -160,10 +159,12 @@ Existing reader access is separate.
 2. Show both exactly. Have them compare the code in the browser before
    pressing Confirm.
 3. Run `sh <plugin root>/bin/siteworthy-mcp --sign-in-finish`. For
-   `not confirmed yet`, wait for the person to confirm before trying again.
+   `not confirmed yet`, wait for the person's confirmation.
 4. For lines starting with `Siteworthy membership: Club membership ended`, follow Ended.
    For lines starting with `Siteworthy membership: Club,`, report the state
    and any offline limit. Neither proves a server connection.
+   `no server on the account` needs nothing if one is connected (see
+   the setup skill). If not, follow Member, no server.
    Treat `Siteworthy membership: Agency` lines the same way.
 
 Follow safe next steps from other replies. Never retry automatically or run a
@@ -183,11 +184,11 @@ First-session lines can repeat. For a Siteworthy greeting name the
 connection, any reported problem and next step. With a saved yes, use
 the status skill to identify a reported problem. Otherwise ask before
 reading. For “Show me the tour” explain saved checks, read-only limits
-and how to open the console in this client only. Do not repeat it unless
+and how to open the console in this client. Do not repeat it unless
 asked. Never write a tour marker or ask for shell permissions.
 Do not invent counts from forced-reader summaries.
 
-Give one relevant hint only. Claude Code with the console uses
+Give one relevant hint. Claude Code with the console uses
 `/siteworthy`. With app support and `console_open` offer “Open the Siteworthy console.”
 Otherwise offer a text question such as “When did a restore last pass?”
 

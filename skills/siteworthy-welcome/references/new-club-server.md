@@ -70,6 +70,14 @@ API token is involved.
 The first run ends by asking for Dokploy's admin account, through the SSH
 tunnel it prints. After the member makes it, they run the same command again.
 
+## Update the server
+
+When a note says their server is behind, tell the member both release numbers
+and give the command from the note unchanged. They sign in to the server with
+SSH and run it themselves. It says what changes and whether it can go back, then
+asks for their yes. Sites and keys stay as they are. If it stops, they run the
+same command again. Never ask for its sign-in code.
+
 ## Local invite
 
 The Club installer prints a gate line and a reader invite. Keep both lines
@@ -86,5 +94,6 @@ again with the unchanged invite. An agency kit's
 `connect.sh --use-club-key <invite>` does the same from a two-line file.
 
 Only say “I can see your server” after the Club reader returns its saved
-server overview. Continue with the first-week restore goal as for an
-existing server.
+server overview. Then offer the first site: with the gate line saved and an
+approval key enrolled, use the setup skill's “Put a first Club site in care”.
+Continue with the first-week restore goal as for an existing server.

@@ -45,9 +45,12 @@ prepare a request, apply or retry from this reader.
 Verify the operator's actual route and pinned policy. Stop if unclear.
 A plan or membership label cannot establish the route.
 
-- On a confirmed Club gate, only the operator runs
-  `siteworthy-gate run <name> --request <file>` and confirms in their
-  terminal. Never substitute direct approval.
+- On a confirmed Club gate, read `change_options` for "what can we safely do
+  next?". Name the stop condition and way back that it gives. Check
+  `incident_list` first. `change_send` asks the operator, whose own key signs.
+  Without these tools only the operator runs
+  `siteworthy-gate run <name> --request <file>` in their terminal. Never
+  substitute direct approval.
 - For direct plugin approval the operator signs one plan with
   `siteworthy plugin-update approve`. Only eligible low-risk plans qualify
   for `siteworthy plugin-update approve-batch`. Each change still requires
