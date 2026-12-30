@@ -245,6 +245,11 @@ def site_fact(row, key, word, *times):
     return f"{word} {words(fact.get('state'))}{at}"
 
 
+# Where a site that a Club server keeps is now (internal/facts/club_care.go).
+PUBLICATION = {"not-published": "not published yet", "published-http": "published, HTTPS not on yet",
+               "published-https": "published with HTTPS", "withdrawn": "taken off its public name"}
+
+
 def sites():
     # The sites are joined from several saved records, so an unreadable snapshot
     # fails the tool and can still leave them in the answer.
@@ -257,10 +262,13 @@ def sites():
     print(f"{len(listed)} site{'' if len(listed) == 1 else 's'} · {when}" if listed
           else f"No site in the saved records. That does not prove that the server has none · {when}")
     for row in listed:
-        care = {"registration", "care-declaration", "selected-site"} & set(row["declared_by"])
+        # A site that a Club server took off its public name and never backed up is not in care.
+        care = {"registration", "care-declaration", "selected-site"} & set(row["declared_by"]) or (
+            "club-care" in row["declared_by"] and "care" in row)
         names = [clean(name) for name in (row.get("untrusted_label"), *(row.get("untrusted_domains") or [])[:3]) if name]
         print("  " + "  ".join([clean(row.get("untrusted_site_ref")), *names,
-                                "in Siteworthy care" if care else "not declared in Siteworthy care"]))
+                                "in Siteworthy care" if care else "not declared in Siteworthy care",
+                                *([PUBLICATION.get(row["publication"], "publication not known")] if "publication" in row else [])]))
         facts = [fact for fact in (
             site_fact(row, "backup", "backup", ("newest_at", "newest")),
             site_fact(row, "restore", "restore", ("last_proven_at", "last proven"), ("last_reported_at", "last reported"))) if fact]
@@ -270,6 +278,9 @@ def sites():
         print("      needs attention: " + (flagged or "nothing in what was observed"))
         if unknown:
             print("      not known: " + unknown)
+        unread = row.get("records_unreadable")
+        if unread:
+            print("      records on the server that could not be read: " + ", ".join(map(words, unread)))
     more = page.get("remaining")
     if more:
         print(f"{launcher.count(more, 10 ** 6)} more. Next page, as JSON: {LAUNCHER} --call site_list --arg "

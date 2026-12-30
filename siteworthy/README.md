@@ -685,7 +685,9 @@ The optional second line shows the snapshot age from the reader's own
 `age_seconds` (`<n> s`, `<n> min`, `<n> h <n> min` or `<n> d <n> h`),
 `stale`, or `age not established (reader clock)`. It then shows
 `care not declared` or `care <fresh> of <expectations> fresh ·
-source integrity verified|not verified`. When the reader sends
+source integrity verified|not verified`. For a Club server's own records
+it says `server records read, not signed` or `server records not read`
+instead. When the reader sends
 `recovery_proof`, the line ends with that answer: the server copy, then the
 count of sites with a proven restore. A proven server copy is never proof
 for a site. `care_status`, `server_overview` and `selected_operation` give
@@ -700,7 +702,7 @@ snapshot 14 min · care 2 of 2 fresh · source integrity verified · server rest
 
 It is printed only if it is at most 160 printable characters and matches the
 partial snapshot format above or
-`snapshot (?:<age>|stale|age not established \(reader clock\)) · care (?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · source integrity (?:verified|not verified))(?: · (?:server restore (?:proven|proof too old|check failed|not proven|not known); )?(?:[0-9]{1,7} of [0-9]{1,7} site restores proven(?:, [0-9]{1,7} too old)?(?:, [0-9]{1,7} failed)?|site restores not known))?`.
+`snapshot (?:<age>|stale|age not established \(reader clock\)) · care (?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · (?:source integrity (?:verified|not verified)|server records (?:read, not signed|not read)))(?: · (?:server restore (?:proven|proof too old|check failed|not proven|not known); )?(?:[0-9]{1,7} of [0-9]{1,7} site restores proven(?:, [0-9]{1,7} too old)?(?:, [0-9]{1,7} failed)?|site restores not known))?`.
 No server text is ever printed. A reader that answers part of the exchange and
 then stalls is killed at the deadline and reported `unreachable`.
 

@@ -81,7 +81,7 @@ if [ "$status" -eq 0 ] && [ ! -s "$err" ] && awk '
         count = care[2]
         # A restore proof that aged out or failed is news even when every declared
         # check is fresh. One that was never made is not news every morning.
-        quiet = ((n == 3 || n == 4 && p[4] ~ /^(server restore (proven|not proven|not known); )?([0-9]+ of [0-9]+ site restores proven|site restores not known)$/) && p[3] == "source integrity verified" &&
+        quiet = ((n == 3 || n == 4 && p[4] ~ /^(server restore (proven|not proven|not known); )?([0-9]+ of [0-9]+ site restores proven|site restores not known)$/) && (p[3] == "source integrity verified" || p[3] == "server records read, not signed") &&
             count ~ /^[1-9][0-9]*$/ && count + 0 <= 1000000 && p[2] == "care " count " of " count " fresh")
     }
     END { if (NR == 2 && quiet) print header "\n" detail }

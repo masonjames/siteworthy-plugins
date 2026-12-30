@@ -104,9 +104,9 @@ export type Overview = Envelope & {
   counts?: { containers: number; images: number; volumes: number; networks: number; projects: number }
   receipt_log?: ReceiptLog | null
 }
-export type Expectation = { kind: string; within_seconds: number; state: string; scope?: string; receipt_sequence?: number; receipt_id?: string; observed_completed_at?: string; age_seconds?: number | null }
+export type Expectation = { kind: string; within_seconds: number; state: string; scope?: string; untrusted_site_ref?: string; reason?: string; receipt_sequence?: number; receipt_id?: string; observed_completed_at?: string; age_seconds?: number | null }
 export type CareSourceReference = { request_pin?: string; checker_key?: string; receipt_id: string; log?: string; run?: string }
-export type CareSource = { kind: 'native-cycle' | 'receipt-log'; availability: string; reason: string; coverage: string; references?: CareSourceReference[] }
+export type CareSource = { kind: 'native-cycle' | 'receipt-log' | 'club-records'; availability: string; reason: string; coverage: string; references?: CareSourceReference[] }
 export type CareSummary = { source?: CareSource | null; next_action?: string; caller_asserted_installation: string; caller_asserted_site: string; evaluated_at: string; expectations: Expectation[]; notice: string }
 export type ReceiptLog = { version: string; availability: string; count: number; head?: string; notice: string }
 export type CareState = { availability: string; evaluated_at?: string; expectations: number; fresh_success: number; log_availability?: string }
@@ -385,7 +385,7 @@ export function isReceiptLog(v: unknown): v is ReceiptLog | null {
 export function isCareSource(v: unknown): v is CareSource | null | undefined {
   if (v === undefined || v === null) return true
   const s = v as CareSource
-  return typeof s === 'object' && (s.kind === 'native-cycle' || s.kind === 'receipt-log') &&
+  return typeof s === 'object' && (s.kind === 'native-cycle' || s.kind === 'receipt-log' || s.kind === 'club-records') &&
     typeof s.availability === 'string' && typeof s.reason === 'string' && typeof s.coverage === 'string' &&
     (s.references === undefined || (Array.isArray(s.references) && s.references.length <= 32 && s.references.every(r =>
       typeof r === 'object' && r !== null && typeof r.receipt_id === 'string' &&
@@ -419,9 +419,14 @@ export function careOutcomeWord(e: Envelope): Word {
 function nextActionRows(e: Envelope, cols: number): Row[] {
   return e.care_expectations?.next_action ? wrapped([`Next action: ${plain(e.care_expectations.next_action, 600)}`], cols, false) : []
 }
-const sourceName = (s: CareSource) => s.kind === 'native-cycle' ? 'native cycle' : 'receipt log'
+const sourceName = (s: CareSource) => s.kind === 'native-cycle' ? 'native cycle' : s.kind === 'club-records' ? "server's own records" : 'receipt log'
+// A Club server's own records are read, never verified: nobody signs them.
+const sourceState = (s: CareSource) => `${sourceName(s)} ${s.kind !== 'club-records' ? `source integrity ${plain(s.availability, 24)}` : s.availability === 'verified' ? 'read, not signed' : 'not read'}`
+// A check, after its site when the server names one for each check (a Club server's own records).
+export const checkName = (e: Expectation, kind = plain(e.kind, 32)) => e.untrusted_site_ref ? `${plain(e.untrusted_site_ref, 60)}: ${kind}` : kind
+export const checkState = (e: Expectation) => `${word(e.state)}${e.reason ? ` · ${plain(e.reason, 60)}` : ''}`
 function sourceSummaryRows(s: CareSource, cols: number): Row[] {
-  return [heading('CARE EVIDENCE', '', cols), ...wrapped([`${sourceName(s)} source integrity ${plain(s.availability, 24)}`, `reason: ${plain(s.reason, 200)}`, `coverage: ${plain(s.coverage, 400)}`], cols)]
+  return [heading('CARE EVIDENCE', '', cols), ...wrapped([sourceState(s), `reason: ${plain(s.reason, 200)}`, `coverage: ${plain(s.coverage, 400)}`], cols)]
 }
 function sourceReferenceRows(s: CareSource, cols: number, expanded: boolean): Row[] {
   // Identity belongs only to a verified read. Never rescue references from a refused read.
@@ -573,7 +578,7 @@ export function careWord(c: Care | undefined, error: string): Word {
 export function careSummary(c: Care): string {
   const s = c.care_status
   if (s.availability === 'not_configured') return some([collectionSummary(c), 'no care expectations declared at startup'], '')
-  return some([collectionSummary(c), `${careOutcomeWord(c)} care outcome`, `${num(s.expectations)} expectations`, `${num(s.fresh_success)} fresh`, c.care_expectations?.source ? `${sourceName(c.care_expectations.source)} source integrity ${plain(c.care_expectations.source.availability, 24)}` : s.log_availability ? `log ${plain(s.log_availability, 24)}` : '', c.reader_clock_status !== 'ok' ? `reader clock ${plain(c.reader_clock_status, 24)}` : ''], '')
+  return some([collectionSummary(c), `${careOutcomeWord(c)} care outcome`, `${num(s.expectations)} expectations`, `${num(s.fresh_success)} fresh`, c.care_expectations?.source ? `${sourceState(c.care_expectations.source)}` : s.log_availability ? `log ${plain(s.log_availability, 24)}` : '', c.reader_clock_status !== 'ok' ? `reader clock ${plain(c.reader_clock_status, 24)}` : ''], '')
 }
 
 export function careRows(c: Care, cols: number, selected: number, expandedAudit = false, selectable = true): Row[] {
@@ -596,14 +601,14 @@ export function careRows(c: Care, cols: number, selected: number, expandedAudit 
   // Guidance precedes potentially long identities, including when audit detail is expanded.
   if (summary.next_action) rows.push(BLANK, ...wrapped([`Next action: ${plain(summary.next_action, 600)}`], cols, false))
   if (summary.source) rows.push(BLANK, ...sourceSummaryRows(summary.source, cols))
-  rows.push(...wrapped([`installation ${plain(summary.caller_asserted_installation, 40)}`, `· site ${plain(summary.caller_asserted_site, 40)}`, '· caller-asserted, not associated with the host'], cols))
+  if (summary.source?.kind !== 'club-records') rows.push(...wrapped([`installation ${plain(summary.caller_asserted_installation, 40)}`, `· site ${plain(summary.caller_asserted_site, 40)}`, '· caller-asserted, not associated with the host'], cols))
   rows.push(BLANK, heading('EXPECTATIONS', `${summary.expectations.length} declared${selectable ? ' · 1–9 selects' : ''}`, cols))
   if (!summary.expectations.length) rows.push([{ t: ' ' }, mark('missing'), { t: 'none declared', dim: true }])
   for (const [index, e] of summary.expectations.slice(0, 9).entries()) {
     const age = typeof e.age_seconds !== 'number' || c.reader_clock_status !== 'ok' ? '' : `${humanAge(e.age_seconds)} ago`
-    rows.push(spread([{ t: `${index + 1} ` }, mark(word(e.state)), { t: `${plain(e.kind, 32)} within ${typeof e.within_seconds === 'number' ? humanAge(e.within_seconds) : 'an unknown window'}`, bold: index === selected }], age, cols))
+    rows.push(spread([{ t: `${index + 1} ` }, mark(word(e.state)), { t: `${checkName(e)} within ${typeof e.within_seconds === 'number' ? humanAge(e.within_seconds) : 'an unknown window'}`, bold: index === selected }], age, cols))
     if (index === selected) {
-      rows.push(...wrapped([e.receipt_id ? `receipt ${plain(e.receipt_id, 80)}` : 'no receipt', e.receipt_sequence !== undefined ? `· sequence ${num(e.receipt_sequence)}` : '', e.observed_completed_at && c.reader_clock_status === 'ok' ? `· completed ${localWhen(e.observed_completed_at)}` : '· completion time not established', `· state ${plain(e.state, 24)}`], cols))
+      rows.push(...wrapped([e.receipt_id ? `receipt ${plain(e.receipt_id, 80)}` : 'no receipt', e.receipt_sequence !== undefined ? `· sequence ${num(e.receipt_sequence)}` : '', e.observed_completed_at && c.reader_clock_status === 'ok' ? `· completed ${localWhen(e.observed_completed_at)}` : '· completion time not established', `· state ${plain(e.state, 24)}`, e.reason ? `· ${plain(e.reason, 60)}` : ''], cols))
     }
   }
   if (summary.expectations.length > 9) rows.push([{ t: `   … ${summary.expectations.length - 9} more`, dim: true }])
@@ -736,7 +741,7 @@ export function operationWord(o: Operation | undefined, error: string): Word {
 }
 export function operationSummary(o: Operation): string {
   const made = SELECTIONS.filter(([key]) => o[key] !== null)
-  return some([made.length ? `${made.length} selections` : o.receipt_log || o.care_source ? 'no other selection' : 'nothing selected at startup', o.care_source ? `${o.care_declared || o.care_source.kind === 'native-cycle' ? `${careOutcomeWord(o)} care outcome · ` : ''}${sourceName(o.care_source)} source integrity ${plain(o.care_source.availability, 24)}` : o.receipt_log ? `log ${plain(o.receipt_log.availability, 24)}` : '', collectionSummary(o), o.care_declared ? 'care declared' : 'no care declared', o.reader_clock_status !== 'ok' ? `reader clock ${plain(o.reader_clock_status, 24)}` : ''], '')
+  return some([made.length ? `${made.length} selections` : o.receipt_log || o.care_source ? 'no other selection' : 'nothing selected at startup', o.care_source ? `${o.care_declared || o.care_source.kind === 'native-cycle' ? `${careOutcomeWord(o)} care outcome · ` : ''}${sourceState(o.care_source)}` : o.receipt_log ? `log ${plain(o.receipt_log.availability, 24)}` : '', collectionSummary(o), o.care_declared ? 'care declared' : 'no care declared', o.reader_clock_status !== 'ok' ? `reader clock ${plain(o.reader_clock_status, 24)}` : ''], '')
 }
 export function operationRows(o: Operation, cols: number, selected: number, expandedAudit = false, selectable = true): Row[] {
   const rows: Row[] = [spread([{ t: 'Siteworthy › Operation', bold: true }], o.reader_clock_status === 'ok' ? `snapshot ${localWhen(o.observed_at)}` : 'snapshot time not established (reader clock)', cols)]
@@ -1429,7 +1434,7 @@ const drawCare = (v: Care) => {
   if (v.care_expectations !== null && (typeof v.care_expectations !== 'object' || !Array.isArray(v.care_expectations.expectations))) throw new Error('care expectations shape')
   if (!isCareSource(v.care_expectations?.source) || (v.care_expectations?.next_action !== undefined && typeof v.care_expectations.next_action !== 'string')) throw new Error('care source shape')
   for (const e of v.care_expectations?.expectations ?? []) {
-    if (typeof e !== 'object' || e === null || typeof e.kind !== 'string' || typeof e.state !== 'string' || !finite(e.within_seconds)) throw new Error('expectation shape')
+    if (typeof e !== 'object' || e === null || typeof e.kind !== 'string' || typeof e.state !== 'string' || !finite(e.within_seconds) || [e.untrusted_site_ref, e.reason].some(v => v !== undefined && typeof v !== 'string')) throw new Error('expectation shape')
     if (e.receipt_sequence !== undefined && !finite(e.receipt_sequence)) throw new Error('receipt sequence shape')
     if (e.age_seconds !== undefined && e.age_seconds !== null && !finite(e.age_seconds)) throw new Error('age shape')
   }
@@ -1880,7 +1885,7 @@ function dataSummary(which: ConsoleView, now: number): string {
       const { freshness: f, overview: o } = state.data
       const current = !state.limit.overview && fresh('inventory_freshness', now) && fresh('server_overview', now)
       const repeated = pairedOverview(f, o, current)
-      return some([statusLine(f, '', false, current), !repeated && o && collectionSummary(o) ? `overview: ${collectionSummary(o)}` : '', o?.care_source && (o.care_status || o.care_source.kind === 'native-cycle') ? `${careOutcomeWord(o)} care outcome · source integrity ${plain(o.care_source.availability, 24)}` : ''], '')
+      return some([statusLine(f, '', false, current), !repeated && o && collectionSummary(o) ? `overview: ${collectionSummary(o)}` : '', o?.care_source && (o.care_status || o.care_source.kind === 'native-cycle') ? `${careOutcomeWord(o)} care outcome · ${o.care_source.kind === 'club-records' ? sourceState(o.care_source) : `source integrity ${plain(o.care_source.availability, 24)}`}` : ''], '')
     }
     case 'context': return contextChoices(state.data.care).some(choice => choice.value === state.contextSelection) ? 'read-only selected context; not approval' : 'selected context unavailable; choose in the pane'
     case 'pending': return state.data.operation ? `approval review ${selectionWord('plugin_update_approval', state.data.operation.plugin_update_approval)}; plugin update ${selectionWord('plugin_update', state.data.operation.plugin_update)}; retained evidence; approval through the terminal helper` : 'plugin update not read'
@@ -1889,7 +1894,7 @@ function dataSummary(which: ConsoleView, now: number): string {
     case 'receipts': {
       const o = state.data.operation
       if (!o) return 'the selected operation was not read'
-      const evidence = o.care_source && (o.care_declared || o.care_source.kind === 'native-cycle') ? `${careOutcomeWord(o)} care outcome · ${sourceName(o.care_source)} source integrity ${plain(o.care_source.availability, 24)}` : o.receipt_log ? `receipt log ${plain(o.receipt_log.availability, 24)}` : 'no receipt log selected'
+      const evidence = o.care_source && (o.care_declared || o.care_source.kind === 'native-cycle') ? `${careOutcomeWord(o)} care outcome · ${sourceState(o.care_source)}` : o.receipt_log ? `receipt log ${plain(o.receipt_log.availability, 24)}` : 'no receipt log selected'
       return some([collectionSummary(o), evidence], '')
     }
   }

@@ -142,10 +142,7 @@ def new_facts(gate, options):
 
 def choose(gate, facts, options, kept):
     """Apply this run's options to the facts. What a kept site was made from is fixed."""
-    given = {name: getattr(options, name) for name in ("export", "url", "source_url", "table_prefix", "carry", "www")}
-    if kept and any(given.values()):
-        raise gate.Failed(f"{facts['site']} is already on the server, so its address and settings are fixed. To change "
-                          "them, start again with another site name")
+    before = dict(facts)
     if options.export and os.path.abspath(options.export) != facts["export"]:
         raise gate.Failed(f"{facts['site']} was started with the export in {facts['export']}. Use another site name "
                           "for another export")
@@ -164,6 +161,9 @@ def choose(gate, facts, options, kept):
             raise gate.Failed("--carry is wp-config.php constant names with commas between them")
         facts["carry"] = names
     facts["www"] = facts["www"] or bool(options.www)
+    if kept and facts != before:
+        raise gate.Failed(f"{facts['site']} is already on the server, so its address and settings are fixed. To go on "
+                          "with it, run the command without its options. To change them, start again with another site name")
     if options.backup_at:
         hours = re.fullmatch(r"([01][0-9]|2[0-3]):([0-5][0-9])", options.backup_at)
         if not hours or not 30 <= int(hours.group(1)) * 60 + int(hours.group(2)) <= 22 * 60:

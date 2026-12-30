@@ -65,7 +65,7 @@ MCP_REQUESTS = b"".join(json.dumps(message, separators=(",", ":")).encode() + b"
 AGE = r"(?:[0-9]{1,12} s|[0-9]{1,12} min|[0-9]{1,12} h [0-9]{1,12} min|[0-9]{1,12} d [0-9]{1,12} h)"
 MCP_LINE = re.compile(
     r"snapshot (?:" + AGE + r"|stale|age not established \(reader clock\)) · care "
-    r"(?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · source integrity (?:verified|not verified))"
+    r"(?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · (?:source integrity (?:verified|not verified)|server records (?:read, not signed|not read)))"
     r"(?: · (?:server restore (?:proven|proof too old|check failed|not proven|not known); )?"
     r"(?:[0-9]{1,7} of [0-9]{1,7} site restores proven(?:, [0-9]{1,7} too old)?(?:, [0-9]{1,7} failed)?|site restores not known))?"
     r"|partial snapshot " + AGE + r" · containerd comparison refused · care not declared"
@@ -1524,7 +1524,7 @@ def mcp_status(replies):
             else:
                 source = section(source)
                 kind, reason = text(source["kind"]), text(source["reason"])
-                if kind not in ("native-cycle", "receipt-log"):
+                if kind not in ("native-cycle", "receipt-log", "club-records"):
                     return None
                 verified = text(source["availability"]) == "verified"
                 # A source that recorded a failure never passes, whatever its
@@ -1544,8 +1544,12 @@ def mcp_status(replies):
                         or not receipt_agrees(source, care.get("receipt_log"), summary["expectations"])):
                     return None
             word = "care ok" if care_ok else "needs attention"
-            care_words = "care %d of %d fresh · source integrity %s" % (
-                fresh, expected, "verified" if verified else "not verified")
+            # A Club server's own records are read, never verified: nobody signs them.
+            if source is not None and source["kind"] == "club-records":
+                evidence = "server records " + ("read, not signed" if verified else "not read")
+            else:
+                evidence = "source integrity " + ("verified" if verified else "not verified")
+            care_words = "care %d of %d fresh · %s" % (fresh, expected, evidence)
     except (KeyError, ValueError, RecursionError):
         return None
     if not clock or stale:
@@ -1655,7 +1659,7 @@ def status_summary(argv, name=None, update=CLAUDE_UPDATE, waiting=None, session_
     # A named connection is shown on the first line, so a person looking
     # after two sites always sees which one this is.
     prefix = "Siteworthy" + (" (" + name + ")" if name else "") + ": "
-    code, output, failure = exchange(argv, MCP_REQUESTS, partial=True)
+    code, output, failure = exchange(argv, MCP_REQUESTS, partial=True, limit=4 * 65536)
     words = {0: "ok", 1: "unreadable", 2: "misconfigured",
              3: "needs attention", 4: "busy"}
     report = output.split(b"\n", 1)[0] == STATUS_HEADER

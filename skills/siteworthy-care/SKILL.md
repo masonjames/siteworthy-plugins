@@ -54,6 +54,16 @@ Separate backup age, off-server custody, matching restore and application
 checks. A backup cannot prove recovery. Neither a receipt nor a recorded
 pass establishes current readiness, completeness or independent verification.
 
+## Sites on a Club server
+
+`source.kind` `club-records` means the server's own records of the sites that
+`siteworthy-gate care` put in care. Each expectation names its site in
+`untrusted_site_ref`. Judge and report each site alone. `reason` says why a
+check is not fresh. `last_good_completed_at` is the last one that passed. The
+records are not signed: say "as the server recorded it", never "verified by an
+independent check". `unavailable` here means that the records could not be
+read. It never means that no site is in care.
+
 ## Is recovery proven?
 
 Answer from `care_status.recovery_proof` when present. `server_overview`

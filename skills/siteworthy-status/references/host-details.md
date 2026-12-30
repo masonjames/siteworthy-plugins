@@ -111,6 +111,10 @@ completion never authorizes deployment; never bypass or apply.
   and `incidents`, each with its own time. Name `attention` first. Say "not
   known" for each word in `not_observed`; an empty `attention` never means
   healthy. `declared_by` `registration` or `care-declaration` means in care.
+  `club-care` with a `care` member means in care on this Club server. `publication`
+  says where that site is now: `not-published`, `published-http`, `published-https`,
+  `withdrawn` (taken off its public name; the copy stays) or `unknown`. Name each
+  record in `records_unreadable` as not read.
   `dokploy` alone means an app with a domain in Dokploy that nobody put in care: name
   it by its domain and `dokploy[].untrusted_name`. When `dokploy_sites` is not `read`,
   say that sites can be missing. `dokploy_apps_without_domain` counts Dokploy apps in

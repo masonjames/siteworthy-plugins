@@ -160,7 +160,7 @@ def care_source_ok(s):
     if absent(s):
         return True
     references = get(s, "references")
-    return (obj(s) and get(s, "kind") in ("native-cycle", "receipt-log")
+    return (obj(s) and get(s, "kind") in ("native-cycle", "receipt-log", "club-records")
             and all(is_text(get(s, k)) for k in ("availability", "reason", "coverage"))
             and optional(references, lambda rs: isinstance(rs, list) and len(rs) <= 32 and all(
                 obj(r) and is_text(get(r, "receipt_id"))
@@ -251,8 +251,15 @@ def selection_ok(key, v):
             and optional(get(v, "wordpress"), lambda w: w is None or obj(w)))
 
 
+def check_name(e, kind):
+    """A check, after its site when the server names one for each check (a Club server's own records)."""
+    site = member(e, "untrusted_site_ref")
+    return f"{plain(site, 60)}: {kind}" if site else kind
+
+
 def expectation_ok(e):
     return (obj(e) and is_text(get(e, "kind")) and is_text(get(e, "state")) and finite(get(e, "within_seconds"))
+            and all(optional(get(e, k), is_text) for k in ("untrusted_site_ref", "reason"))
             and optional(get(e, "receipt_sequence"), finite) and optional(get(e, "age_seconds"), lambda a: a is None or finite(a)))
 
 
@@ -529,7 +536,8 @@ def care_card(everything):
                 "mean backups are missing. Checks appear here once a care plan is declared."))
         w = care_word(c)
         expectations = expectations_of(c)
-        rows = [row(f"{plain(e['kind'], 32)} within {human_age(e['within_seconds'])}", word(e["state"]), tone(word(e["state"])))
+        rows = [row(f"{check_name(e, plain(e['kind'], 32))} within {human_age(e['within_seconds'])}",
+                    word(e["state"]) + (f" · {plain(e['reason'], 60)}" if member(e, "reason") else ""), tone(word(e["state"])))
                 for e in expectations[:9]]
         if len(expectations) > 9:
             rows.append(row("More checks", str(len(expectations) - 9)))
@@ -808,7 +816,7 @@ def recovery_check_row(c, e, w):
     age, clock = get(e, "age_seconds"), c["reader_clock_status"]
     said = (f"age not established (reader clock {plain(clock, 24)})" if clock != "ok"
             else f"{human_age(age)} ago" if finite(age) and age >= 0 else "age not recorded")
-    label = "Care run recovery check" + (" (server copy, not a site)" if get(e, "scope") == "server-copy" else "")
+    label = check_name(e, "Care run recovery check") + (" (server copy, not a site)" if get(e, "scope") == "server-copy" else "")
     return row(label, f"{w}, from the care run, {said}; window {human_age(e['within_seconds'])}", tone(w))
 
 
