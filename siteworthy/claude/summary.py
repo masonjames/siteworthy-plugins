@@ -68,6 +68,7 @@ MCP_LINE = re.compile(
     r"(?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · (?:source integrity (?:verified|not verified)|server records (?:read, not signed|not read)))"
     r"(?: · (?:server restore (?:proven|proof too old|check failed|not proven|not known); )?"
     r"(?:[0-9]{1,7} of [0-9]{1,7} site restores proven(?:, [0-9]{1,7} too old)?(?:, [0-9]{1,7} failed)?|site restores not known))?"
+    r"(?: · (?:1 check|[0-9]{1,7} checks) not read)?"
     r"|partial snapshot " + AGE + r" · containerd comparison refused · care not declared"
 )
 # --check sends the setup skill's handshake and nothing else.
@@ -1207,11 +1208,25 @@ def human_age(seconds):
     return "%d d %d h" % (seconds // 86400, seconds % 86400 // 3600)
 
 
+# Failed checks of one part of the snapshot, which neither its age nor care rests
+# on (the mod's failedPart). A source not named here can touch anything.
+CHECKS = frozenset((
+    "docker", "dokploy", "host-updater", "tailscale-service", "tailscale-prefs",
+    "host-service-image", "host-service-libc", "host-boot-artifacts",
+    "snap-service", "snap-inventory", "snap-system", "apt-policy", "apt-authentication",
+    "docker-components/containerd", "docker-components/runc", "docker-components/docker-init",
+))
+
+
 def collected(data):
-    # Collection failures leave the snapshot incomplete: nothing else is read.
+    # Any other collection failure leaves the snapshot incomplete: nothing else is read.
     omitted = count(data.get("failures_omitted", 0), 10 ** 6)
-    if type(data.get("failures")) is not list or data["failures"] or omitted:
+    if type(data.get("failures")) is not list or omitted:
         raise ValueError("collection failure")
+    for failure in data["failures"]:
+        source = text(section(failure)["source"])
+        if source not in CHECKS and not source.startswith("host-packages/"):
+            raise ValueError("collection failure")
     return text(data["reader_clock_status"]) == "ok"
 
 
@@ -1492,6 +1507,9 @@ def mcp_status(replies):
         fresh = count(status["fresh_success"], expected)
         if not same_snapshot(freshness, care, availability == "not_configured"):
             return None
+        # One snapshot sends the same failed checks on both reads.
+        if freshness.get("failures") != care.get("failures"):
+            return None
         if availability == "not_configured" and expected == 0 and partial_inventory(freshness, care):
             return "needs attention", ("partial snapshot " + human_age(age)
                                        + " · containerd comparison refused · care not declared")
@@ -1561,9 +1579,15 @@ def mcp_status(replies):
     else:
         snapshot = human_age(age)
     line = "snapshot " + snapshot + " · " + care_words
+    # The checks that were not read are always said, and are never a pass.
+    unread = len(freshness["failures"])
+    unread_words = " · %d check%s not read" % (unread, "" if unread == 1 else "s") if unread else ""
+    if unread:
+        word = "needs attention"
     recovery = recovery_words(care.get("recovery_proof"))
-    if recovery and printable(line + " · " + recovery):
+    if recovery and printable(line + " · " + recovery + unread_words):
         line += " · " + recovery
+    line += unread_words
     return word, line
 
 

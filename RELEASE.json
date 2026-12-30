@@ -1,8 +1,8 @@
 {
-  "sequence": 31,
+  "sequence": 32,
   "source_repository": "masonjames/siteworthy",
-  "source_commit": "faaeab3e1f20b7bd403eef0ee474a40e91da082f",
-  "plugin_version": "0.31.0",
+  "source_commit": "aa65d1c9d0f2e4fa8a61bb686b67e139873a007a",
+  "plugin_version": "0.32.0",
   "left_out": [
     "siteworthy/antigravity/tests/",
     "siteworthy/app/tests/",
@@ -24,5 +24,5 @@
     "siteworthy-tools",
     "siteworthy-welcome"
   ],
-  "manifest_sha256": "9b726f74b55583cda63d99212c5a5ffa7339c497ef6ccdc9cd44d6ca015c728f"
+  "manifest_sha256": "bb13794f6d2fb6689c4b2b1e218b4009c5d7760ba5c60c3481ad70cce25d90d6"
 }

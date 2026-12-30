@@ -655,7 +655,8 @@ reader's own fields, never from this machine's clock:
 | Reader's answer | Word |
 | --- | --- |
 | Both reads report the same fresh host snapshot, both clocks are reliable, only the containerd comparison was refused and care is explicitly undeclared | `needs attention` |
-| Not exactly the replies above, a field of the wrong type or out of range, any other collection failure or positive `failures_omitted` in either result | `unreadable` |
+| Not exactly the replies above, a field of the wrong type or out of range, a collection failure of an unknown kind or positive `failures_omitted` in either result | `unreadable` |
+| Failed checks of named parts of the snapshot only (Docker, Dokploy, packages, updates, the private network, a system check); the line ends with `<n> checks not read` | `needs attention` |
 | `reader_clock_status` not exactly `ok` in either result, or `stale` true | `needs attention` |
 | Care declared and not `availability` `ok` with every expectation `fresh-success` (at least one), a source whose `availability` is not `verified` (or, without a source, `log_availability` not `verified`), or a native cycle whose `reason` is not `verified-selected-bundles` | `needs attention` |
 | Fresh inventory with care `not_configured` | `inventory only` |
@@ -702,7 +703,7 @@ snapshot 14 min · care 2 of 2 fresh · source integrity verified · server rest
 
 It is printed only if it is at most 160 printable characters and matches the
 partial snapshot format above or
-`snapshot (?:<age>|stale|age not established \(reader clock\)) · care (?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · (?:source integrity (?:verified|not verified)|server records (?:read, not signed|not read)))(?: · (?:server restore (?:proven|proof too old|check failed|not proven|not known); )?(?:[0-9]{1,7} of [0-9]{1,7} site restores proven(?:, [0-9]{1,7} too old)?(?:, [0-9]{1,7} failed)?|site restores not known))?`.
+`snapshot (?:<age>|stale|age not established \(reader clock\)) · care (?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · (?:source integrity (?:verified|not verified)|server records (?:read, not signed|not read)))(?: · (?:server restore (?:proven|proof too old|check failed|not proven|not known); )?(?:[0-9]{1,7} of [0-9]{1,7} site restores proven(?:, [0-9]{1,7} too old)?(?:, [0-9]{1,7} failed)?|site restores not known))?(?: · (?:1 check|[0-9]{1,7} checks) not read)?`.
 No server text is ever printed. A reader that answers part of the exchange and
 then stalls is killed at the deadline and reported `unreachable`.
 

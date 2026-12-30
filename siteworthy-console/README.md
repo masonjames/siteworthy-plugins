@@ -43,7 +43,7 @@ with a next step, and offer `r` to check again and `q` to close. When a read
 fails, the pane shows the plugin's own sentence about the cause.
 
 When only the containerd comparison was refused, a fresh inventory read
-still reports a collection failure. The terminal overview shows **Partial
+still reports the check that was not read. The terminal overview shows **Partial
 snapshot** with the age, observation time and remaining host facts when
 both current reads agree. Expand the audit details to see the failure on
 each read. A partial snapshot gives no assurance about the running service
@@ -134,7 +134,10 @@ The rules the drawing keeps, in every view:
   inconclusive by its own word). The one header mark above the rows is `ok`
   only when every selection and the selected log are and the read's envelope
   carries no collection failure; the care and overview headers count their own
-  envelopes' collection failures the same way, as failed; the receipts view draws the log of the `selected_operation`
+  envelopes' collection failures the same way, as failed. A failed check of one
+  named part (Docker, Dokploy, packages, automatic updates, the private network
+  or a system check) is different: it is listed and counted as `check not read`,
+  and only the answers that rest on that part are not known. The receipts view draws the log of the `selected_operation`
   read and never a log an earlier read carried. The operation header does not
   stand in for the server's exit code: care expectations and snapshot
   staleness have their own views.
@@ -514,7 +517,8 @@ fresh success; failed, stale, incomplete and clock-ambiguous care remain adverse
 
 Care outcomes are evaluated separately from envelope collection failures.
 Fresh, verified care can say `ok care outcome` while the aggregate Care and
-Operation headers remain `failed` with explicit collection failure notices.
+Operation headers remain `failed` with explicit collection failure notices,
+unless every failed check belongs to a named part, which care does not rest on.
 Care toasts track outcome transitions even while collection failures persist,
 and include the collection failure count, including server-omitted failures; a
 count-only change also triggers a toast. Omitted failures remain adverse even

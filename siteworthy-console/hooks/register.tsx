@@ -468,16 +468,33 @@ function clockRows(e: Envelope, cols: number, context = ''): Row[] {
   if (e.reader_clock_status === 'ok') return []
   return [spread([mark('uncertain'), { t: `${context}reader clock ${plain(e.reader_clock_status, 24)}: ages and freshness are not established by this read`, bold: true }], '', cols)]
 }
-export const collectionCount = (e: Envelope) => e.failures.length + (e.failures_omitted ?? 0)
+// The part of the snapshot a failed check belongs to, by the fixed source name the collector gives
+// it (internal/collector, internal/facts). Each part is read on its own, so a failure there leaves
+// every answer about another part standing. `checks` are comparisons no answer here rests on. A
+// source not named here (`host` included) can touch anything, and so can a failure left out.
+export type Part = 'docker' | 'dokploy' | 'packages' | 'updates' | 'network' | 'checks'
+export function failedPart(f: Failure): Part | undefined {
+  const source = f.source
+  if (source === 'docker' || source === 'dokploy') return source
+  if (source === 'host-packages/unattended' || source === 'host-updater') return 'updates'
+  if (source.startsWith('host-packages/')) return 'packages'
+  if (source === 'tailscale-service' || source === 'tailscale-prefs') return 'network'
+  return ['host-service-image', 'host-service-libc', 'host-boot-artifacts', 'snap-service', 'snap-inventory', 'snap-system', 'apt-policy', 'apt-authentication',
+    'docker-components/containerd', 'docker-components/runc', 'docker-components/docker-init'].includes(source) ? 'checks' : undefined
+}
+// The failures that leave an answer incomplete: those of the parts it uses, and any whose part is not known.
+export const collectionFailures = (e: Envelope, uses: readonly Part[] = []) => e.failures.filter(f => { const part = failedPart(f); return !part || uses.includes(part) })
+export const collectionCount = (e: Envelope, uses: readonly Part[] = []) => collectionFailures(e, uses).length + (e.failures_omitted ?? 0)
 function collectionSummary(e: Envelope): string {
-  const count = collectionCount(e)
-  return count ? `${count} collection failure${count === 1 ? '' : 's'}` : ''
+  const count = e.failures.length + (e.failures_omitted ?? 0)
+  if (!count) return ''
+  return collectionCount(e) ? `${count} collection failure${count === 1 ? '' : 's'}` : `${count} check${count === 1 ? '' : 's'} not read`
 }
 function failureRows(e: Envelope, cols: number, context = ''): Row[] {
   const rows: Row[] = []
   const shown = e.failures.slice(0, 6)
-  for (const f of shown) rows.push([{ t: ' ' }, mark('failed'), { t: `${context}collection ${plain(f.source, 24)} ${plain(f.class, 24)}`, dim: true }])
-  const more = collectionCount(e) - shown.length
+  for (const f of shown) rows.push([{ t: ' ' }, mark(failedPart(f) ? 'attention' : 'failed'), { t: `${context}collection ${plain(f.source, 24)} ${plain(f.class, 24)}`, dim: true }])
+  const more = e.failures.length + (e.failures_omitted ?? 0) - shown.length
   if (more > 0) rows.push([{ t: `   ${context}… ${more} more collection failure${more === 1 ? '' : 's'}`, dim: true }])
   return fit(rows, cols)
 }
@@ -489,7 +506,7 @@ export function freshnessWord(f: Freshness | undefined, error: string): Word {
   if (error || !f) return 'unverifiable'
   if (collectionCount(f)) return 'failed'
   if (f.reader_clock_status !== 'ok') return 'uncertain'
-  return f.stale ? 'stale' : 'ok'
+  return f.stale ? 'stale' : f.failures.length ? 'attention' : 'ok'
 }
 export const OPEN_HINT = ' · /siteworthy opens the console'
 const REFUSAL_NEXT = 'Ask the host operator to check for a reason recorded locally at that time. Keep the collector’s protections on.'
@@ -499,7 +516,7 @@ export function statusLine(f: Freshness | undefined, error: string, throttled = 
   const limit = throttled ? `${f ? ' · cached' : ''} · read limit` : ''
   if (error || !f) return `Siteworthy snapshot freshness ${m}${limit}`
   if (current && !throttled && pairedServiceImageRefusal(f, f, 'inventory_freshness')) {
-    return `Siteworthy · Partial snapshot · ${humanAge(f.age_seconds)} old · ${m} collection (containerd comparison refused)`
+    return `Siteworthy · Partial snapshot · ${humanAge(f.age_seconds)} old · ${mark('failed').t.trim()} collection (containerd comparison refused)`
   }
   const age = f.reader_clock_status === 'ok' ? ` · snapshot ${humanAge(f.age_seconds)}` : ''
   const failures = collectionSummary(f) ? ` · ${collectionSummary(f)}` : ''
@@ -512,7 +529,8 @@ export function overviewWord(f: Freshness | undefined, o: Overview | undefined, 
   if (!error && f && o && collectionCount(o)) return 'failed'
   const w = freshnessWord(f, error)
   if (w === 'ok' && !o) return 'unverifiable'
-  return w === 'ok' && o && o.reader_clock_status !== 'ok' ? 'uncertain' : w
+  if (w === 'ok' && o && o.reader_clock_status !== 'ok') return 'uncertain'
+  return w === 'ok' && (f?.failures.length || o?.failures.length) ? 'attention' : w
 }
 // A retained read never qualifies, even when the failure and timestamp still match.
 function pairedOverview(f: Freshness | undefined, o: Overview | undefined, current: boolean) {
@@ -544,12 +562,12 @@ export function overviewRows(f: Freshness | undefined, o: Overview | undefined, 
     const w = freshnessWord(f, freshnessError)
     const text = f.reader_clock_status !== 'ok' ? `snapshot freshness: age not established (reader clock ${plain(f.reader_clock_status, 24)})` : f.stale ? `snapshot freshness: stale · ${humanAge(f.age_seconds)} old or from the future · host state is unknown` : `snapshot freshness: ${humanAge(f.age_seconds)} old`
     rows.push(spread([mark(w), { t: text, bold: true }], '', cols))
-    if (collectionCount(f)) rows.push(...wrapped([collectionSummary(f)], cols))
+    if (collectionSummary(f)) rows.push(...wrapped([collectionSummary(f)], cols))
     rows.push(...clockRows(f, cols, 'inventory freshness: '), ...failureRows(f, cols, 'inventory freshness: '))
     if (f.message) rows.push(...wrapped([plain(f.message, 200)], cols))
   }
   // The overview read is a second envelope: its own clock status and failures are drawn too.
-  if (!partial && o && (o.reader_clock_status !== 'ok' || collectionCount(o))) rows.push(...clockRows(o, cols, 'server overview: '), ...failureRows(o, cols, 'server overview: '))
+  if (!partial && o && (o.reader_clock_status !== 'ok' || collectionSummary(o))) rows.push(...clockRows(o, cols, 'server overview: '), ...failureRows(o, cols, 'server overview: '))
   rows.push(BLANK, heading('HOST', 'as the snapshot recorded it · platform text', cols))
   if (!o) {
     rows.push([{ t: ' ' }, mark('unverifiable'), { t: 'server overview was not read', dim: true }])
@@ -1694,7 +1712,7 @@ async function load($: EngineInterface, which: ConsoleView = state.current, quie
       noteRead('inventory_freshness', f)
       if (f.data) {
         state.data.freshness = f.data
-        toastOnChange($, 'snapshot', freshnessWord(f.data, ''), `Siteworthy: snapshot is ${freshnessWord(f.data, '')}`)
+        toastOnChange($, 'snapshot', freshnessWord(f.data, ''), `Siteworthy: ${freshnessWord(f.data, '') === 'attention' ? collectionSummary(f.data) : `snapshot is ${freshnessWord(f.data, '')}`}`)
         toastOnChange($, 'clock', f.data.reader_clock_status, `Siteworthy: reader clock ${plain(f.data.reader_clock_status, 24)}`)
       }
       if (!f.throttled) state.overviewErrors.freshness = f.error

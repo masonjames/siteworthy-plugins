@@ -297,9 +297,26 @@ def checked(name, read):
     return dict(made, limited=limited) if limited else made
 
 
+# The part of the snapshot a failed check belongs to (register.tsx failedPart), by its title in the
+# console. A source not named here can touch anything. No card below rests on a named part.
+PARTS = {"docker": "Docker", "dokploy": "Dokploy", "host-packages/unattended": "Automatic updates", "host-updater": "Automatic updates",
+         "tailscale-service": "Private network", "tailscale-prefs": "Private network",
+         **dict.fromkeys(("host-service-image", "host-service-libc", "host-boot-artifacts", "snap-service", "snap-inventory", "snap-system",
+                          "apt-policy", "apt-authentication", "docker-components/containerd", "docker-components/runc",
+                          "docker-components/docker-init"), "System checks")}
+
+
+def failed_part(f):
+    return PARTS.get(f["source"]) or ("Packages" if f["source"].startswith("host-packages/") else None)
+
+
+def collection_failures(v):
+    return [f for f in v["failures"] if not failed_part(f)]
+
+
 def collected(v):
-    """How many collection failures a read names or counts."""
-    return len(v["failures"]) + int(v.get("failures_omitted", 0))
+    """How many collection failures leave every answer in a read incomplete."""
+    return len(collection_failures(v)) + int(v.get("failures_omitted", 0))
 
 
 # ---- the one partial snapshot whose other facts still stand (shared.ts sharedServiceImageRefusal) ----
@@ -308,7 +325,7 @@ BASE_FIELDS = {"observed_at", "reader_clock_status", "notice", "failures", "fail
 
 
 def service_image_refused(v):
-    return (v["reader_clock_status"] == "ok" and "evidence_scope" not in v and "message" not in v and collected(v) == 1
+    return (v["reader_clock_status"] == "ok" and "evidence_scope" not in v and "message" not in v and not v.get("failures_omitted")
             and v["failures"] == [{"source": IMAGE_REFUSED, "class": "refused"}])
 
 
@@ -429,7 +446,8 @@ def standing(everything, names):
     broken = next((name for name in names if everything.broken(name)), None)
     if broken:
         v = everything.value(broken)
-        first = f" ({plain(v['failures'][0]['source'], 24)} {plain(v['failures'][0]['class'], 24)})" if v["failures"] else ""
+        failures = collection_failures(v)
+        first = f" ({plain(failures[0]['source'], 24)} {plain(failures[0]['class'], 24)})" if failures else ""
         return "unknown", f"{READ_TITLE[broken]} was incomplete: {counted(collected(v), 'collection failure', 'collection failures')}{first}."
     kept = next(((name, r) for name, r in own if not r["current"]), None)
     if kept:
@@ -525,9 +543,56 @@ def receipt_log_of(v):
     return None if absent(log) else log
 
 
+APP_COUNTS = ("files_unreadable", "apps", "apps_not_on_these_servers", "apps_with_fresh_backup", "apps_with_passed_restore_test",
+              "apps_needing_attention", "listed_omitted")
+
+
+def app_backup_ok(a):
+    test = get(a, "last_restore_test")
+    return (is_text(get(a, "untrusted_app_name")) and is_text(get(a, "state"))
+            and all(optional(get(a, k), is_text) for k in ("reason", "last_backup_at"))
+            and optional(get(a, "left_out_of_restore_tests"), is_bool)
+            and (test is MISSING or (obj(test) and is_text(get(test, "state")) and is_text(get(test, "tested_at"))
+                                     and optional(get(test, "reason"), is_text)
+                                     and all(optional(get(test, k), is_bool) for k in ("older_than_90_days", "age_unknown")))))
+
+
+def app_backups_ok(b):
+    return (obj(b) and all(is_bool(get(b, k)) for k in ("available", "stale", "run_in_progress"))
+            and all(optional(get(b, k), is_text) for k in ("reason", "observed_at")) and all(count(get(b, k)) for k in APP_COUNTS)
+            and isinstance(get(b, "listed"), list) and all(obj(a) and app_backup_ok(a) for a in b["listed"]))
+
+
+def app_failed(a):
+    return a["state"] in ("failed", "uncertain") or (
+        not a.get("left_out_of_restore_tests") and a["state"] != "skipped"
+        and obj(a.get("last_restore_test")) and a["last_restore_test"]["state"] == "failed")
+
+
+def app_backups_need(c):
+    b = get(c, "app_backups")
+    if b is MISSING:
+        return None
+    if not app_backups_ok(b):
+        return "the server sent the app backups in a shape this console does not know", "attention"
+    if not b["available"]:
+        return "the server could not read its app backup results", "attention"
+    n = b["apps_needing_attention"]
+    if n:
+        return (f"{num(n)} of {counted(b['apps'], 'app', 'apps')} {'needs' if n == 1 else 'need'} a look",
+                "failed" if any(map(app_failed, b["listed"])) else "attention")
+    return ("the results are old, or one could not be read", "attention") if b["stale"] else None
+
+
 def care_card(everything):
     def make():
         c = everything.value("care_status")
+        b = get(c, "app_backups")
+        if c["care_status"]["availability"] == "not_configured" and not everything.partial and app_backups_ok(b) and b["available"]:
+            need = app_backups_need(c)
+            return body(f"{num(b['apps_with_fresh_backup'])} of {num(b['apps'])}", "apps have a fresh backup", [
+                row("Restore tests", f"{num(b['apps_with_passed_restore_test'])} of {num(b['apps'])} passed"),
+                row("Care plan", "not declared yet")], need[1] if need else "neutral")
         if c["care_status"]["availability"] == "not_configured":
             return body("Not set up", "care plan not declared yet", empty=(
                 "No care plan is set up on this reader yet (this does not mean backups are missing or an error occurred)."
@@ -1007,7 +1072,8 @@ def marker_consistent(o, e):
 def restart(o):
     """Whether the reboot marker is set ("Yes", "No" or "Not known"), and its age on a partial snapshot."""
     e, refused = get(o, "reboot_evidence"), service_image_refused(o)
-    if get(e, "known") is not True or not is_bool(get(e, "required")) or (refused and not marker_consistent(o, e)):
+    if get(e, "known") is not True or not is_bool(get(e, "required")) or (
+            any(f["source"] == IMAGE_REFUSED for f in o["failures"]) and not marker_consistent(o, e)):
         return "Not known", ""
     if not e["required"]:
         return "No", ""
@@ -1078,12 +1144,18 @@ def needs_items(everything):
             add(READ_TITLE[name], counted(collected(read["value"]), "collection failure", "collection failures"), "failed")
         if read["value"]["reader_clock_status"] != "ok":
             add(READ_TITLE[name], f"reader clock {plain(read['value']['reader_clock_status'], 24)}")
+    parts = {}
+    for name in READS:
+        if everything[name]["state"] == "read" and not everything.independent(name):
+            for x in everything.value(name)["failures"]:
+                said = f"{plain(x['source'], 40)} {plain(x['class'], 24)}"
+                if failed_part(x) and said not in parts.setdefault(failed_part(x), []):
+                    parts[failed_part(x)].append(said)
     review = prepared_review(everything)
     if everything["server_overview"]["state"] == "read":
         o = everything.value("server_overview")
-        supported = everything.partial or all(x["source"] != IMAGE_REFUSED for x in o["failures"])
         flag, marker_age = restart(o)
-        if not everything.partial and supported and flag == "Yes":
+        if not everything.partial and flag == "Yes":
             add("Server", "needs a restart")
         if source_of(o, fallback=False):
             w = source_word(o, "care_status" in o)
@@ -1099,8 +1171,9 @@ def needs_items(everything):
             add("Advisories", advisories)
         updates = package_updates(o)
         if is_text(updates):
-            add("Cached security updates" if everything.partial else "Security updates", f"Not known: {updates}")
-        elif supported and updates[1]:
+            if "Packages" not in parts:
+                add("Cached security updates" if everything.partial else "Security updates", f"Not known: {updates}")
+        elif updates[1]:
             if everything.partial:
                 offers = "" if get(o["package_summary"], "offer_evidence_known") is True else " · individual offers incomplete"
                 add("Cached security updates", f"{num(updates[1])} of {num(updates[0])} pending{offers}")
@@ -1120,6 +1193,9 @@ def needs_items(everything):
             if needs(w):
                 once("Care", f"{w}: {plain(next_action(c), 160)}" if next_action(c) else w, tone(w))
             log_item(c, native(c, get(get(c, "care_expectations"), "source")))
+        backups = app_backups_need(c)
+        if backups:
+            add("App backups", *backups)
     if everything["selected_operation"]["state"] == "read":
         o = everything.value("selected_operation")
         for r in selection_rows(everything, TITLES):
@@ -1129,6 +1205,8 @@ def needs_items(everything):
         if needs(w):
             once("Care", f"{w} (from the selected operation)", tone(w))
         log_item(o, native(o, get(o, "care_source")))
+    for title, said in parts.items():
+        add(title, f"Not known: {said[0]}" + (f" and {len(said) - 1} more" if len(said) > 1 else ""))
     return items
 
 
@@ -1248,6 +1326,8 @@ def packages_line(everything):
     if everything["server_overview"]["state"] != "read":
         return "System packages: not known" + observed(everything, "server_overview")
     updates = package_updates(everything.value("server_overview"))
+    if any(failed_part(f) == "Packages" for f in everything.value("server_overview")["failures"]):
+        updates = "a package check could not be read"
     counts = f"not known: {updates}" if is_text(updates) else f"{num(updates[1])} security and {num(updates[0] - updates[1])} other updates waiting"
     return f"System packages: {counts}" + observed(everything, "server_overview")
 
