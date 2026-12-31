@@ -1,0 +1,22 @@
+{
+  "name": "siteworthy",
+  "version": "0.34.0",
+  "description": "Ask Figaro to check a public website for free. See security, speed, accessibility and SEO findings. Invited teams can also read saved hosting inventory and review backup and restore evidence.",
+  "author": { "name": "Mason James" },
+  "homepage": "https://siteworthy.dev",
+  "repository": "https://github.com/masonjames/siteworthy-plugins",
+  "keywords": ["wordpress", "hosting", "backups", "monitoring", "website-audit", "seo", "accessibility", "security"],
+  "logo": "assets/icon.svg",
+  "skills": "./skills/",
+  "mcpServers": {
+    "siteworthy": {
+      "command": "sh",
+      "args": ["${CURSOR_PLUGIN_ROOT}/scripts/siteworthy-app"],
+      "env": {"SITEWORTHY_CLIENT": "cursor"}
+    },
+    "siteworthy-scan": {
+      "command": "sh",
+      "args": ["${CURSOR_PLUGIN_ROOT}/scripts/siteworthy-scan"]
+    }
+  }
+}

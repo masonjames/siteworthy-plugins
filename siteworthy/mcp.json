@@ -4,13 +4,13 @@
       "type": "stdio",
       "command": "sh",
       "args": [
-        "./bin/siteworthy-app"
+        "./scripts/siteworthy-app"
       ],
       "cwd": "./"
     },
     "siteworthy-scan": {
       "command": "sh",
-      "args": ["./bin/siteworthy-scan"],
+      "args": ["./scripts/siteworthy-scan"],
       "type": "stdio",
       "cwd": "./"
     }

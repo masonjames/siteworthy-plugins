@@ -59,7 +59,7 @@ Names can miss sessions. Keep the installer's own checks in place.
 Before quitting
 Keep a separate terminal open. Save work and note your intended connection
 privately. In a kit unpacked at ~/siteworthy, check the local selection with
-  sh ~/siteworthy/siteworthy/bin/siteworthy-mcp --current
+  sh ~/siteworthy/siteworthy/scripts/siteworthy-mcp --current
 If it differs or is unclear, stop. Exit affected CLI sessions and quit the
 apps normally. Rerun this helper. Ask the operator about persistent matches.
 

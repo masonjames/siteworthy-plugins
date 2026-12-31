@@ -23,10 +23,20 @@ A null count leaves coverage unknown. Do not merge counts across hosts.
 For a worker view with incomplete coverage, suggest checking the manager
 connection separately. Never switch automatically.
 
+## Without sudo
+
+Check `boundary.collector_account` and `failures`. Say "Not visible without
+sudo" for local parts that this account may not read (`unauthorized` or
+`permission`). Never call a server healthy using parts it could not see.
+`dokploy: unauthorized` is an API-key issue, not sudo. Keep its wording and
+other failure words, such as `timeout` and `malformed`.
+
 A `docker` failure `unauthorized` means that this reader's account may not
 read Docker. Say "containers are not visible without sudo". Never say that
 Docker is down or that there are no containers. Do not advise adding the
 account to the `docker` group: that group has full control of the server.
+For an `unprivileged` account, `docker: unreachable` means that Docker was
+not found on this server. Sudo would show nothing more about it.
 
 ## Security offers and installed packages
 

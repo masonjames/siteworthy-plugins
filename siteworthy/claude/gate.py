@@ -4,6 +4,7 @@
   siteworthy-gate --server <address> ...   use that server's gate, on a computer with more than one
   siteworthy-gate chain          check the gate's audit chain against the head kept here
   siteworthy-gate run <name>     ask for a yes, send one named command, show the receipt
+  siteworthy-gate redeploy <app>[/<service>] <image now> <new image>   give one Dokploy app another image
   siteworthy-gate care <site>    put a site in care, one approved step at a time (first_site.py)
 
 The gate (docs/operator-gate.md) runs only names its pinned policy lists. A
@@ -50,6 +51,8 @@ HOST_ALIAS = "siteworthy-club-gate"
 APPROVAL_KEY = ".ssh/siteworthy_club_approval"
 READER_KEY = ".ssh/siteworthy_agency_reader_ed25519"
 EXPORT = "audit-export"
+REDEPLOY = "app-redeploy"
+IMAGE = re.compile(r"[a-z0-9][A-Za-z0-9._:/@-]{0,511}")
 NAME = re.compile(r"[a-z]([a-z0-9-]{0,62}[a-z0-9])?")
 ACCOUNT = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -639,6 +642,17 @@ def send_export(argv, header, sources, child={}):
         writer.join()
 
 
+def redeploy(app, now, new, at=None):
+    """Ask for one app's new image, in words that the person can check before the yes."""
+    name, _, service = app.partition("/")
+    if not name or not app.isprintable() or len(app) > 192 or not IMAGE.fullmatch(now) \
+            or not IMAGE.fullmatch(new) or not re.search(r"@sha256:[0-9a-f]{64}$", new):
+        raise Failed("give the app, the image that it runs now, and the new image with its @sha256: digest")
+    body = json.dumps({"version": "dokploy-redeploy-request-v1", "service": name, "compose_service": service,
+                       "expected_image": now, "new_image": new}, separators=(",", ":"))
+    return run(REDEPLOY, prepared=({"request": body}, {"request": f"redeploy {app}, from {now} to {new}"}), at=at)
+
+
 def never_accepted(stderr, values, name, before, after):
     """True only when ssh itself says that the key was refused, and the checked record has no row for this change."""
     denied = f"{values['user']}@{values['host']}: Permission denied (".encode()
@@ -650,14 +664,15 @@ def never_accepted(stderr, values, name, before, after):
 
 
 def run(name, request=None, upload=None, prepared=None, *, yes=None, say=None, child={}, strict=False, drafter=None,
-        at=None):
+        at=None, into=None):
     """Ask, sign, send and show the receipt. prepared is (fields, {field: what its document is}).
     drafter is the app_label of the app that asked, or {} when it gave none.
 
     The person's own terminal asks, shows and takes the key's PIN, unless the chat's
     form does (changes.py): yes, say and child (for ssh-keygen and ssh) then stand in for it.
     With strict, a gate record that does not check ends it before the yes. at is the address of the
-    server whose gate it goes to (gate_values)."""
+    server whose gate it goes to (gate_values). into is an open file that takes the command's
+    output, which is then never shown; its own last words are."""
     yes = yes or ask
     say = say or (lambda text: print(text, flush=True))
     if not NAME.fullmatch(name):
@@ -665,6 +680,8 @@ def run(name, request=None, upload=None, prepared=None, *, yes=None, say=None, c
     values = gate_values(at)
     host = values["host"]
     fields = None
+    if name == REDEPLOY and prepared is None:  # a request file would not show the images before the yes
+        raise Failed("use siteworthy-gate redeploy <app> <image now> <new image>")
     if name == "export-upload" and upload is None:
         raise Failed("use siteworthy-gate export-upload <site> <private export directory>")
     if upload is not None:
@@ -705,7 +722,7 @@ def run(name, request=None, upload=None, prepared=None, *, yes=None, say=None, c
         else:
             result = subprocess.run(argv, input=body,
                                     stdin=subprocess.DEVNULL if body is None else None,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, **child)
+                                    stdout=into or subprocess.PIPE, stderr=subprocess.PIPE, **child)
     except OSError:
         raise Failed("cannot start ssh") from None
     if result.returncode == 255:
@@ -716,8 +733,8 @@ def run(name, request=None, upload=None, prepared=None, *, yes=None, say=None, c
             "do not repeat it. Run `siteworthy-gate chain` and read the record.")
         return 4
     answer = gate_answer(result.stderr, name)
-    output = result.stdout[:65536].decode("utf-8", errors="replace")
-    if result.returncode != 0:
+    output = (result.stdout or b"")[:65536].decode("utf-8", errors="replace")
+    if result.returncode != 0 or into:
         # The command's own reason. The gate's lines are read below.
         output += "\n" + "\n".join(line for line in result.stderr[-65536:].decode("utf-8", errors="replace").splitlines()
                                   if not line.startswith("siteworthy: operator-gate: "))
@@ -782,12 +799,14 @@ def main(argv):
         host = None
         if argv[:1] == ["--server"] and len(argv) > 2:
             host, argv = argv[1], argv[2:]
-            if argv[0] not in ("run", "chain", "export-upload"):
-                raise Failed("--server goes with run, chain and export-upload")
+            if argv[0] not in ("run", "chain", "export-upload", "redeploy"):
+                raise Failed("--server goes with run, chain, export-upload and redeploy")
         if argv[:1] == ["setup"]:
             return setup(argv[1:])
         if len(argv) == 3 and argv[0] == "export-upload":
             return export_upload(argv[1], argv[2], at=host)
+        if len(argv) == 4 and argv[0] == "redeploy":
+            return redeploy(*argv[1:], at=host)
         if argv[:1] == ["care"]:
             return first_site().main(SimpleNamespace(**globals()), argv[1:])
         if argv == ["chain"]:
@@ -806,6 +825,7 @@ def main(argv):
             return run(argv[1], at=host)
         print("usage: siteworthy-gate setup gate <address> <port> ssh-ed25519 <key> <account> | "
               "[--server <address>] chain | [--server <address>] run <name> [--request <file>] | export-upload <site> <private export directory> | "
+              "[--server <address>] redeploy <app>[/<service>] <image now> <new image> | "
               "care <site> [--help] | approve <plan> | touch-id <op://vault/item/field> [account] | touch-id off", file=sys.stderr)
         return 2
     except Failed as failure:

@@ -40,7 +40,7 @@ BACKUP_AT = "07:30"
 RETEST_DAYS = 35
 RENEW_DAYS = 30
 # The plugin's bin directory is not on the person's own PATH, so name the file.
-COMMAND = f"sh {shlex.quote(str(Path(__file__).resolve().parents[1] / 'bin' / 'siteworthy-gate'))} care"
+COMMAND = f"sh {shlex.quote(str(Path(__file__).resolve().parents[1] / 'scripts' / 'siteworthy-gate'))} care"
 STORE_COMMAND = "curl -fsSL https://siteworthy.dev/server.sh | sudo sh -s -- --backup-store"
 
 
@@ -189,16 +189,39 @@ def printable(gate, value):
     return gate.plain(value) if isinstance(value, str) else value
 
 
-def read_records(gate, values):
+def read_records(gate, values, *, guided=False):
     """The server's own record of images, imports, backups and restore tests."""
+    records = read_once(gate, values)
+    if records is not None:
+        return records
+    if not guided:
+        raise gate.Failed("the status check was interrupted")
+    print("The status check was interrupted. Checking again.", flush=True)
+    try:
+        records = read_once(gate, values)
+        if records is None:
+            raise gate.Failed("the second status check was interrupted")
+        return records
+    except gate.Failed as problem:
+        raise gate.Failed(f"{problem}. Finished steps are saved. Run the same command again to continue.") from None
+
+
+def read_once(gate, values):
+    """Only an interrupted read may be retried. Never repeat an approved step."""
     try:
         result = subprocess.run(gate.ssh_argv(values, gate.READER_KEY, RECORDS, True), stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=400)
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        return None
+    except OSError:
         raise gate.Failed("could not read what the server has (no answer)") from None
     if result.returncode == 255:
         raise gate.Failed("could not reach the gate (host key not trusted, SSH refused, or the reader key expired)")
     answer = gate.gate_answer(result.stderr, RECORDS)
+    # A gate timeout (or a killed child) has no child exit status. Exit 4
+    # alone could instead mean a refusal or an unwritten audit record.
+    if result.returncode == 4 and answer and answer[:2] == ("ran", -1):
+        return None
     if answer and answer[0] == "refused":
         if answer[1] in ("command-not-named", "command-not-allowed"):
             raise gate.Failed("the server's Siteworthy is older than this plugin; update the server first")
@@ -502,10 +525,10 @@ def main(gate, argv):
     if options.status:
         if facts is None:
             raise gate.Failed(f"{options.site} was not started on this computer")
-        records = read_records(gate, values)
+        records = read_records(gate, values, guided=True)
         show_status(facts, records, next_step(facts, records, values["host"]))
         return 0
-    records = read_records(gate, values)
+    records = read_records(gate, values, guided=True)
     kept = site_of(records, options.site)["kept"]
     if facts is None:
         if kept is not None or site_of(records, options.site)["export"]:
@@ -529,4 +552,4 @@ def main(gate, argv):
         if code != 0:
             return code
         previous = step.name
-        records = read_records(gate, values)
+        records = read_records(gate, values, guided=True)

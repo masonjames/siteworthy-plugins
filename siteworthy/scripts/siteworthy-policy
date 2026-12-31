@@ -1,0 +1,10 @@
+#!/bin/sh
+# Claude Code's PreToolUse check. Exit 2 refuses the tool call, so every
+# failure here has to end with 2: any other code lets the call through.
+PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+command -v python3 >/dev/null 2>&1 || {
+    printf 'Siteworthy policy: python3 is required\n' >&2
+    exit 2
+}
+exec python3 -I "${0%/*}/../claude/pretooluse_allowlist.py"

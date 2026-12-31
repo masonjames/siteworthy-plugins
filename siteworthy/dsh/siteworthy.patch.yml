@@ -8,4 +8,4 @@
         serverName: siteworthy
         transport: stdio
         command: sh
-        args: ["/Users/you/siteworthy/siteworthy/bin/siteworthy-mcp"]
+        args: ["/Users/you/siteworthy/siteworthy/scripts/siteworthy-mcp"]

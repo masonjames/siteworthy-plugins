@@ -36,7 +36,7 @@ YES_SECONDS = 600       # a form without an answer sends nothing
 ANSWER_SECONDS = 45     # a longer change goes on; the client gets an answer now
 ROWS, ROWS_MAX = 20, 100
 READS = (gate.EXPORT, "care-records")
-TERMINAL = f"sh {shlex.quote(str(Path(__file__).resolve().parents[1] / 'bin' / 'siteworthy-gate'))} care"
+TERMINAL = f"sh {shlex.quote(str(Path(__file__).resolve().parents[1] / 'scripts' / 'siteworthy-gate'))} care"
 WINDOW_SECONDS = 240    # each of the two key windows; both end inside the request's 10 minutes
 OUTPUT_FILE = "last-change-output"  # what the command printed, for the person
 

@@ -27,8 +27,8 @@ while [ -L "$script" ]; do
     esac
 done
 root=$(cd -P "${script%/*}/.." && pwd -P) || fail 'cannot find plugin root'
-launcher=$root/bin/siteworthy-mcp
-[ -f "$launcher" ] && [ -r "$launcher" ] || fail 'cannot read bin/siteworthy-mcp'
+launcher=$root/scripts/siteworthy-mcp
+[ -f "$launcher" ] && [ -r "$launcher" ] || fail 'cannot read scripts/siteworthy-mcp'
 
 umask 077
 work=$(mktemp -d "${TMPDIR:-/tmp}/siteworthy-morning.XXXXXXXX") || fail 'cannot create temporary directory'

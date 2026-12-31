@@ -2,12 +2,12 @@
   "mcpServers": {
     "siteworthy": {
       "command": "sh",
-      "args": ["${PLUGIN_ROOT}/bin/siteworthy-app"],
+      "args": ["${PLUGIN_ROOT}/scripts/siteworthy-app"],
       "env": {"SITEWORTHY_CLIENT": "antigravity"}
     },
     "siteworthy-scan": {
       "command": "sh",
-      "args": ["${PLUGIN_ROOT}/bin/siteworthy-scan"]
+      "args": ["${PLUGIN_ROOT}/scripts/siteworthy-scan"]
     }
   }
 }

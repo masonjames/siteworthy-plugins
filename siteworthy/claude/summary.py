@@ -108,6 +108,9 @@ CODEX_UPDATE = (KIT_UPDATE + "codex plugin marketplace upgrade siteworthy-agents
 ANTIGRAVITY_UPDATE = (KIT_UPDATE + "agy plugin install "
                       "https://github.com/masonjames/siteworthy-plugins/tree/main/siteworthy, then restart Antigravity")
 GEMINI_UPDATE = KIT_UPDATE + "gemini extensions update siteworthy"
+# Cursor has no update command for a plugin folder: the copy is the install.
+CURSOR_UPDATE = (KIT_UPDATE[:-len("run ")] + "copy its siteworthy folder over ~/.cursor/plugins/local/siteworthy, "
+                 "then restart Cursor")
 # A Club member updates their own server (issue #1408). Only a Club server has
 # this reader account, and install_server.py prints the same command.
 CLUB_READER = "siteworthy-club-reader@"
@@ -1888,6 +1891,7 @@ def check(argv, name=None):
         ("ChatGPT or Codex", CODEX_UPDATE),
         ("Antigravity", ANTIGRAVITY_UPDATE),
         ("Gemini CLI", GEMINI_UPDATE),
+        ("Cursor", CURSOR_UPDATE),
     ):
         note = older_note(release, update)
         if note:
@@ -1942,8 +1946,9 @@ VERBS = (
         ("--current", "", "", "the connection that the next session uses"),
         ("--use", "<connection>", "", "choose the connection for the next session"),
         ("--server-command", "", "", "print the command that sets up a new server or renews its reader key"),
-        ("--existing-server-command", "", "", "the same for a server that already runs sites"),
-        ("--server-connect", "", SERVER, "paste the server's reader line, then save and check it"),
+        ("--existing-server-command", "[name]", "", "the same for a server that already runs sites"),
+        ("--no-sudo-server-command", "<name> [address]", "", "the same where your account there has no sudo"),
+        ("--server-connect", "[name]", SERVER, "paste the server's reader line, then save and check it"),
         ("--dry-run", "", "", "print the ssh command and do not run it"),
     )),
     ("Membership and the weekly check", (
@@ -1974,7 +1979,7 @@ READ_VERBS = ("incidents", "sites", "receipts", "--call", "--reader-tools", "--w
 def show_help():
     import shlex  # the start hook must open no file that only --help needs
     print("Usage: sh " + shlex.quote(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                                "bin", "siteworthy-mcp")) + " [verb]\n"
+                                                "scripts", "siteworthy-mcp")) + " [verb]\n"
           "With no verb it is the MCP server that an AI client starts.\n"
           "* contacts your server, + contacts a Siteworthy service. The others stay on this computer.")
     for title, verbs in VERBS:
@@ -2004,8 +2009,8 @@ def main():
         # work the same without it.
         here = os.path.dirname(os.path.abspath(__file__))
         os.execv(sys.executable, [sys.executable, "-I", os.path.join(here, "membership.py")] + args)
-    if args in (["--server-command"], ["--existing-server-command"], ["--server-connect"]):
-        # Setting up a Club member's new or existing server is its own module (new_server.py).
+    if args[:1] in (["--server-command"], ["--existing-server-command"], ["--no-sudo-server-command"], ["--server-connect"]):
+        # Setting up a person's new or existing server is its own module (new_server.py).
         here = os.path.dirname(os.path.abspath(__file__))
         os.execv(sys.executable, [sys.executable, "-I", os.path.join(here, "new_server.py")] + args)
     if args[:1] in (["--tools"], ["--tools-remember"]):

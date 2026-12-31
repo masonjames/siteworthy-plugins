@@ -1,0 +1,14 @@
+{
+  "name": "siteworthy-cursor",
+  "owner": { "name": "Mason James" },
+  "metadata": {
+    "description": "Check a public website for free or review saved care records with an agency invite."
+  },
+  "plugins": [
+    {
+      "name": "siteworthy",
+      "source": "./siteworthy",
+      "description": "Ask Figaro to check a public website for free. See security, speed, accessibility and SEO findings. Invited teams can also read saved hosting inventory and review backup and restore evidence."
+    }
+  ]
+}

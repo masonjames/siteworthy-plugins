@@ -62,7 +62,7 @@ If it answers 404, the installer is not published yet. Say so and stop.
 If a check fails, give the next step for that check. A passing check is
 permission for nothing. Explain what the full install adds and wait for the
 member's yes. Then, on their computer, run
-`sh <plugin root>/bin/siteworthy-mcp --server-command`. It makes the reader key
+`sh <plugin root>/scripts/siteworthy-mcp --server-command`. It makes the reader key
 once and prints the full command. Give that command unchanged; never write one
 yourself. The installer requests membership through the browser. No provider
 API token is involved.
@@ -86,7 +86,7 @@ Use the reader invite only. Have the member verify the address, port,
 reader host key and enrolled public key independently. Stop on a mismatch.
 
 On the original computer, the member runs
-`sh <plugin root>/bin/siteworthy-mcp --server-connect` in their own terminal
+`sh <plugin root>/scripts/siteworthy-mcp --server-connect` in their own terminal
 and pastes the reader invite there. Never run the invite as a shell command.
 The command saves local connection settings and checks the reader. Get
 the member's agreement before it reads. If the check fails, they can run it

@@ -309,9 +309,19 @@ export type UpdateDeclines = { recorded: boolean; reason?: string; held_count?: 
 // when it answers, so it can be true beside an earlier freshness read that said current.
 type ConfiguredSites = {
   observed_at: string; total_observed: number; collector_omitted: number; collector_failures: number;
-  sites: { kind: string; untrusted_name?: string }[];
+  unreadable_folders?: number; count_incomplete?: boolean;
+  sites: { kind: string; untrusted_name?: string; access?: string; framework?: string; framework_version?: string }[];
 };
-type Sections = { configured_sites: ConfiguredSites; package_summary: PackageSummary; updater_policy: UpdaterPolicy; updater_execution: UpdaterExecution; tailscale_evidence: Tailscale; host_figures: HostFigures; host_trends: HostTrends; webroot_check: WebrootCheck; exposure: Exposure; update_declines: UpdateDeclines };
+// support_window (internal/facts/support_window.go): local distro-info-data schedule projection.
+// Optional OS, LTS, phase, summary and limits fields are sent for Debian schedules.
+export type SupportWindow = {
+  known: boolean; snapshot_stale: boolean; observed_at: string; source: string; notice: string;
+  column?: string; os?: string; os_version?: string; series?: string; standard_end?: string;
+  lts_end?: string; lts_column?: string; phase?: string; summary?: string; limits?: string;
+  source_sha256?: string; source_modified_at?: string; untrusted_data_package_version?: string;
+  legacy_estimate_month?: string; unknown_reason?: string;
+};
+type Sections = { configured_sites: ConfiguredSites; package_summary: PackageSummary; support_window: SupportWindow; updater_policy: UpdaterPolicy; updater_execution: UpdaterExecution; tailscale_evidence: Tailscale; host_figures: HostFigures; host_trends: HostTrends; webroot_check: WebrootCheck; exposure: Exposure; update_declines: UpdateDeclines };
 // The sections are checked one by one where a card reads them (`section`): one the server sent
 // in a shape this console does not know makes only the cards that rest on it not known.
 export type ServerOverview = Overview & { [K in keyof Sections]?: unknown } & { reader_version?: unknown; reader_version_known?: unknown };
@@ -322,7 +332,7 @@ export type ServerOverview = Overview & { [K in keyof Sections]?: unknown } & { 
 // cut to sixteen, the rest counted. A reader older than the record, and a selected-site reader,
 // do not send the member.
 export type ContainerHealth = {
-  recorded: boolean; reason?: string; containers_known?: boolean;
+  recorded: boolean; reason?: string; containers_known?: boolean; job_exits?: unknown;
   in_trouble?: { id?: unknown; untrusted_name: string; trouble: string; restart_count: number }[]; omitted?: number; not_inspected?: number;
 };
 export type ContainerRecord = {
@@ -439,15 +449,21 @@ const trendsShape = (t: unknown) => object(t) && optional(t.history_reason, text
   && Array.isArray(t.figures) && t.figures.every(f => object(f) && text(f.figure) && share(f.used_percent) && share(f.limit_percent) && text(f.state)
     && optional(f.day, changeShape) && optional(f.week, changeShape) && optional(f.usual_percent, u => Array.isArray(u) && u.length === 2 && u.every(share) && u[0] <= u[1])
     && optional(f.series_percent, s => Array.isArray(s) && s.length <= MOST_POINTS && s.every(n => n === null || share(n))));
+const supportWindowShape = (w: unknown) => object(w) && bool(w.known) && bool(w.snapshot_stale)
+  && text(w.observed_at) && text(w.source) && text(w.notice)
+  && ['column', 'os', 'os_version', 'series', 'standard_end', 'lts_end', 'lts_column', 'phase', 'summary', 'limits', 'source_sha256', 'source_modified_at', 'untrusted_data_package_version', 'legacy_estimate_month', 'unknown_reason'].every(key => optional(w[key], text));
 const SECTION_SHAPES: { [K in keyof Sections]: (v: unknown) => boolean } = {
   package_summary: summaryShape,
+  support_window: supportWindowShape,
   updater_policy: u => object(u) && optional(u.known, bool) && optional(u.declared_periodic_unattended_upgrade, text) && optional(u.snapshot_stale, bool),
   updater_execution: u => object(u) && bool(u.known) && Array.isArray(u.units) && u.units.every(unitShape) && optional(u.snapshot_stale, bool),
   tailscale_evidence: tailscaleShape,
   configured_sites: (v: unknown) => object(v) && text(v.observed_at) && Number.isFinite(Date.parse(v.observed_at as string))
     && count(v.total_observed) && count(v.collector_omitted) && count(v.collector_failures)
+    && optional(v.unreadable_folders, count) && optional(v.count_incomplete, bool)
     && Array.isArray(v.sites) && v.sites.length === Math.min(v.total_observed, 16)
-    && v.sites.every(s => object(s) && typeof s.kind === 'string' && ['wordpress', 'proxy', 'php', 'static', 'redirect', 'unknown'].includes(s.kind) && optional(s.untrusted_name, text)),
+    && v.sites.every(s => object(s) && typeof s.kind === 'string' && ['wordpress', 'proxy', 'php', 'static', 'redirect', 'unknown'].includes(s.kind)
+      && optional(s.untrusted_name, text) && optional(s.access, a => a === 'not-readable') && optional(s.framework, text) && optional(s.framework_version, text)),
   host_figures: figuresShape,
   host_trends: trendsShape,
   webroot_check: webrootShape,
@@ -648,7 +664,7 @@ export function pairedServiceImageRefusal(f: Freshness, v: Envelope, name: ReadN
   if (name === 'selected_operation') return data.care_declared === false && data.receipt_log === null
     && data.recent_window === null && SELECTIONS.every(([key]) => data[key] === null)
     && hasOnly(v, [...BASE_FIELDS, 'care_declared', 'receipt_log', 'receipt_entries', 'recent_window', ...SELECTIONS.map(([key]) => key)]);
-  if (name === 'container_list') return hasOnly(v, [...BASE_FIELDS, 'containers', 'container_health']);
+  if (name === 'container_list') return hasOnly(v, [...BASE_FIELDS, 'containers', 'container_health', 'image_scans']);
   if (name === 'dokploy_projects') return hasOnly(v, [...BASE_FIELDS, 'availability', 'dokploy', 'dokploy_view']);
   return name === 'inventory_freshness' && v === f;
 }
@@ -677,6 +693,43 @@ export function independentRead(all: All, name: ReadName): boolean {
       && o.value.counts?.containers === list.value.containers.length;
   }
   return true;
+}
+
+export const NOT_VISIBLE_WITHOUT_SUDO = 'Not visible without sudo';
+export const isPermissionFailureClass = (cls: unknown): boolean => cls === 'unauthorized' || cls === 'permission';
+const LOCAL_SUDO_SOURCES = new Set(['', 'docker', 'host', 'host-updater', 'snap', 'tailscale', 'service-image', 'service-libc', 'server-read']);
+const LOCAL_SUDO_PREFIXES = ['host-', 'docker-', 'snap-', 'tailscale-', 'apt-'];
+export function isLocalSudoSource(source: string | undefined): boolean {
+  const s = source ?? '';
+  if (s === 'dokploy' || s.startsWith('dokploy/')) return false;
+  if (LOCAL_SUDO_SOURCES.has(s)) return true;
+  return LOCAL_SUDO_PREFIXES.some(p => s.startsWith(p));
+}
+export const NO_DOCKER = 'Not found on this server';
+export const unprivileged = (o: Overview): boolean => object(o.boundary) && o.boundary.collector_account === 'unprivileged';
+// The collector calls an account whose Docker is unreachable unprivileged only when no Docker
+// socket exists. Sudo would show nothing more there.
+export const dockerAbsent = (o: Overview): boolean => unprivileged(o) && Array.isArray(o.failures) && o.failures.some(f => f.source === 'docker' && f.class === 'unreachable');
+export function hasSudoGap(o: Overview | undefined): boolean {
+  if (!o) return false;
+  if (unprivileged(o) && !dockerAbsent(o)) return true;
+  return Array.isArray(o.failures) && o.failures.some(f => isPermissionFailureClass(f.class) && isLocalSudoSource(f.source));
+}
+export function sudoHidden(e: Envelope | undefined, source?: string): boolean {
+  if (!e) return false;
+  if (source !== undefined) {
+    return isLocalSudoSource(source) && Array.isArray(e.failures) && e.failures.some(f => f.source === source && isPermissionFailureClass(f.class));
+  }
+  const o = e as Overview;
+  if (object(o.boundary) && o.boundary.collector_account === 'unprivileged') return true;
+  return Array.isArray(e.failures) && e.failures.some(f => isPermissionFailureClass(f.class) && isLocalSudoSource(f.source));
+}
+export function dockerSudoHidden(o: Overview | undefined): boolean {
+  if (!o) return false;
+  return (unprivileged(o) && !dockerAbsent(o)) || sudoHidden(o, 'docker');
+}
+export function partSudoHidden(e: Envelope | undefined, part: Part): boolean {
+  return !!e && Array.isArray(e.failures) && e.failures.some(f => failedPart(f) === part && isPermissionFailureClass(f.class) && isLocalSudoSource(f.source));
 }
 
 export function dockerObserved(o: Overview): boolean {
@@ -1017,6 +1070,17 @@ export function siteName(all: All, site: unknown): string | undefined {
 export function scopeLine(reads: Reads, prechecked?: All): string {
   return scopeLines(prechecked ?? checkAll(reads)).scope;
 }
+export function hostOnly(all: All): boolean {
+  // A selected-site reply may have been refused before reaching this model.
+  // Keep host labels off mixed, malformed and retained answers. A current
+  // answer can still describe a partial collection or a stale snapshot.
+  return ALL_READS.every(key => {
+    const read = all[key];
+    return read.state === 'loading' || (read.state === 'read' && read.current
+      && !('evidence_scope' in read.value) && !('selected_container_count' in read.value));
+  });
+}
+
 // The brief shares the visible site and age only. Never derive it by parsing the header.
 export function scopeLines(all: All): { scope: string; briefScope: string } {
   const o = all.server_overview.state === 'read' ? all.server_overview.value : undefined;
@@ -1028,15 +1092,7 @@ export function scopeLines(all: All): { scope: string; briefScope: string } {
   const snapshot = !f || age === 'unknown' ? 'snapshot age not known' : f.stale ? `snapshot stale: ${age} old or from the future` : `snapshot ${age} ago`;
   const observed = f && all.partial ? ' · observed ' + localTime(f.observed_at, all.zone) : '';
   const site = siteOf(all);
-  // A selected-site reply may have been refused before reaching this model.
-  // Keep host labels off mixed, malformed and retained answers. A current
-  // answer can still describe a partial collection or a stale snapshot.
-  const hostOnly = ALL_READS.every(key => {
-    const read = all[key];
-    return read.state === 'loading' || (read.state === 'read' && read.current
-      && !('evidence_scope' in read.value) && !('selected_container_count' in read.value));
-  });
-  const server = hostOnly ? serverLabelOf(o) : undefined;
+  const server = hostOnly(all) ? serverLabelOf(o) : undefined;
   return { scope: [site, server && `Server "${server}"`, host, release, snapshot + observed].filter(Boolean).join(' · '),
     briefScope: [site, snapshot + observed].filter(Boolean).join(' · ') };
 }
@@ -1114,6 +1170,7 @@ export function someNames(names: string[], total: number): string {
 // Every container string is untrusted and sanitized via `plain` before leaving these helpers.
 export type StackScopeTag = 'unclassified' | 'agency' | 'owner' | 'lab';
 export type ObservedContainer = {
+  id?: string;
   name: string;
   state: string;
   image: string;
@@ -1200,6 +1257,7 @@ export function groupContainerStacks(records: readonly ContainerRecord[]): Group
     const stackKey = swarmStack || composeProject || inferred.stackKey;
     const service = composeService || swarmService || inferred.service;
     const item: ObservedContainer = { name, state, image, createdAt, volumes, stackKey, service };
+    if (typeof rec.untrusted_id === 'string' && /^[a-f0-9]{12}$/.test(rec.untrusted_id)) item.id = rec.untrusted_id;
     const list = byStack.get(stackKey);
     if (list) list.push(item);
     else byStack.set(stackKey, [item]);
@@ -1464,11 +1522,15 @@ function markerConsistent(o: ServerOverview, e: Record<string, unknown>): boolea
   const marker = e.marker_modified_at;
   const age = e.age_at_observation_seconds;
   if (!count(age)) return false;
+  if (e.basis !== undefined && (e.basis !== 'kernel-comparison' || e.required !== true)) return false;
   if (!e.required) {
     const f = packagesOf(o);
     return f.known && f.p.dpkg_known === true && f.p.evidence_omitted === false && marker === '' && age === 0
       && e.age_known === false && e.packages_known === false && e.packages_omitted === 0
       && Array.isArray(e.untrusted_packages) && !e.untrusted_packages.length;
+  }
+  if (e.basis === 'kernel-comparison') {
+    return e.age_known === false && marker === '' && age === 0;
   }
   if (e.age_known !== true || !snapshotTime(marker) || !snapshotTime(o.observed_at)) return false;
   const seconds = (v: string) => Math.floor(Date.parse(v) / 1000);
@@ -1481,10 +1543,10 @@ export function restart(o: ServerOverview): { value: string; tone: Tone; markerA
   const refused = serviceImageRefused(o);
   // Beside any failed look at the containerd service, the marker counts only when its own times agree.
   const doubted = o.failures.some(f => f.source === 'host-service-image');
-  if (!e || e.known !== true || typeof e.required !== 'boolean' || (doubted && !markerConsistent(o, e)))
+  if (!e || e.known !== true || typeof e.required !== 'boolean' || (e.basis === 'kernel-comparison' && !e.required) || (doubted && !markerConsistent(o, e)))
     return { value: 'Not known', tone: 'neutral' };
   // Only the paired refusal checks the marker's age against both timestamps.
-  if (e.required && refused && count(e.age_at_observation_seconds))
+  if (e.required && refused && count(e.age_at_observation_seconds) && e.age_known === true)
     return { value: 'Yes', tone: 'attention', markerAge: humanAge(e.age_at_observation_seconds) };
   return e.required ? { value: 'Yes', tone: 'attention' } : { value: 'No', tone: 'ok' };
 }
@@ -1508,6 +1570,7 @@ export function hostCoverage(o: Overview) {
   const host = o.evidence_scope === undefined && !o.failures_omitted;
   const boundary = host && object(o.boundary) ? o.boundary : {};
   const failed = (source: string) => o.failures.some(f => f.source === source);
+  const dockerSudo = dockerSudoHidden(o);
   const d = o.docker;
   const version = plain(d?.untrusted_server_version);
   const reported = host && boundary.docker_socket !== 'absent' && !failed('docker')
@@ -1516,7 +1579,7 @@ export function hostCoverage(o: Overview) {
   const worker = state === 'active' && d?.manager === false;
   const swarm = worker ? 'Swarm worker view (no manager control reported)' : state === 'active' && d?.manager === true ? 'Swarm manager view'
     : state === 'pending' || state === 'inactive' ? `Swarm ${state}` : 'Swarm role not known';
-  const docker = reported ? `${version} · ${swarm}` : swarm;
+  const docker = dockerSudo ? NOT_VISIBLE_WITHOUT_SUDO : host && dockerAbsent(o) ? NO_DOCKER : reported ? `${version} · ${swarm}` : swarm;
   // The collector sets "unknown" for a configured key of unknown authority.
   // Without that key or after a failure the default project count is zero.
   const key = boundary.dokploy_key_capability;
@@ -1543,24 +1606,30 @@ function serverCard(all: All): Unbadged {
     const r = restart(o);
     const updates = updateRows(o);
     const partial = all.partial;
+    const dockerSudo = dockerSudoHidden(o);
+    const containersEmpty = (all.container_list.state === 'read' && all.container_list.value.containers.length === 0)
+      || o.counts?.containers === 0;
+    const containersSudo = sudoHidden(o, 'docker') || (dockerSudo && containersEmpty);
     const conflicts = all.container_list.state === 'read' && all.container_list.value.containers.length !== o.counts?.containers;
-    const containers = o.failures.some(f => failedPart(f) === 'docker') || (partial && (conflicts || !dockerObserved(o) || !count(o.counts?.containers))) ? 'Not known' : num(o.counts?.containers);
+    const containers = containersSudo ? NOT_VISIBLE_WITHOUT_SUDO : dockerAbsent(o) ? NO_DOCKER
+      : o.failures.some(f => failedPart(f) === 'docker') || (partial && (conflicts || !dockerObserved(o) || !count(o.counts?.containers))) ? 'Not known' : num(o.counts?.containers);
     const rows = [
       row(partial ? 'Reboot flag' : 'Restart needed', r.value, r.tone),
       ...updates.rows,
-      row('Docker', docker),
-      ...(o.counts || partial ? [row('Containers', containers)] : []),
-      row('Dokploy projects', projects),
+      row('Docker', docker, dockerSudo ? 'attention' : 'neutral'),
+      ...(o.counts || partial ? [row('Containers', containers, containersSudo ? 'attention' : 'neutral')] : []),
+      row('Dokploy projects', projects, 'neutral'),
       row('Disk, memory, load', 'On the Server tab'),
     ];
-    return { figure: plain(host.untrusted_hostname, 40) || 'No hostname', caption: [plain(host.untrusted_os), plain(host.untrusted_os_version), plain(host.untrusted_arch)].filter(Boolean).join(' · ') || 'system not known', rows, tone: r.tone === 'attention' || updates.tone === 'attention' ? 'attention' : 'neutral' };
+    return { figure: plain(host.untrusted_hostname, 40) || 'No hostname', caption: [plain(host.untrusted_os), plain(host.untrusted_os_version), plain(host.untrusted_arch)].filter(Boolean).join(' · ') || 'system not known', rows, tone: r.tone === 'attention' || updates.tone === 'attention' || hasSudoGap(o) ? 'attention' : 'neutral' };
   });
   // An unrelated collection failure must not hide the selected host's scope.
   // Keep the failure, unknown badge and partial label. Never revive a prior read.
   const read = all.server_overview;
   if (made.state === 'unknown' && read.state === 'read' && read.current && collectionCount(read.value)) {
     const { docker, projects } = hostCoverage(read.value);
-    const rows = [row('Docker', docker), row('Dokploy projects', projects)];
+    const dockerSudo = dockerSudoHidden(read.value);
+    const rows = [row('Docker', docker, dockerSudo ? 'attention' : 'neutral'), row('Dokploy projects', projects, 'neutral')];
     const f = all.inventory_freshness;
     const aged = read.value.reader_clock_status === 'ok' && f.state === 'read' && f.current && !collectionCount(f.value)
       && f.value.reader_clock_status === 'ok' && f.value.observed_at === read.value.observed_at;
@@ -1617,12 +1686,14 @@ const PART_TITLE: Record<Part, string> = { docker: 'Docker', dokploy: 'Dokploy',
 // The checks that could not be read, one row for each part of the snapshot. Every read repeats them.
 function failedParts(all: All): Map<Part, string[]> {
   const parts = new Map<Part, string[]>();
+  const o = all.server_overview;
+  const noDocker = o.state === 'read' && dockerAbsent(o.value);
   for (const name of FEEDING) {
     const read = all[name];
     if (read.state !== 'read' || independentRead(all, name)) continue;
     for (const f of openFailures(read.value)) {
       const part = failedPart(f);
-      const said = `${plain(f.source, 40)} ${plain(f.class, 24)}`;
+      const said = isPermissionFailureClass(f.class) && isLocalSudoSource(f.source) ? NOT_VISIBLE_WITHOUT_SUDO : noDocker && f.source === 'docker' && f.class === 'unreachable' ? NO_DOCKER : `${plain(f.source, 40)} ${plain(f.class, 24)}`;
       if (part && !parts.get(part)?.includes(said)) parts.set(part, [...parts.get(part) ?? [], said]);
     }
   }
@@ -1713,7 +1784,20 @@ function needsItems(all: All): CardRow[] {
     if (needs(w)) once('Care', `${w} (from the selected operation)`, TONE[w]);
     logItem(op.value, op.value.care_source?.kind === 'native-cycle');
   }
-  for (const [part, said] of parts) items.push(row(PART_TITLE[part], `Not known: ${said[0]}${said.length > 1 ? ` and ${said.length - 1} more` : ''}`, 'attention'));
+  for (const [part, said] of parts) {
+    if (said.length === 1 && said[0] === NO_DOCKER) { items.push(row(PART_TITLE[part], NO_DOCKER, 'neutral')); continue; }
+    const hasSudo = said.includes(NOT_VISIBLE_WITHOUT_SUDO);
+    const others = said.filter(s => s !== NOT_VISIBLE_WITHOUT_SUDO);
+    const text = hasSudo && others.length === 0
+      ? NOT_VISIBLE_WITHOUT_SUDO
+      : hasSudo
+        ? `${NOT_VISIBLE_WITHOUT_SUDO}; also ${others[0]}${others.length > 1 ? ` and ${others.length - 1} more` : ''}`
+        : `Not known: ${said[0]}${said.length > 1 ? ` and ${said.length - 1} more` : ''}`;
+    items.push(row(PART_TITLE[part], text, 'attention'));
+  }
+  if (o.state === 'read' && hasSudoGap(o.value) && ![...parts.values()].some(list => list.includes(NOT_VISIBLE_WITHOUT_SUDO))) {
+    items.push(row('Server visibility', NOT_VISIBLE_WITHOUT_SUDO, 'attention'));
+  }
   if (FEEDING.some(name => { const read = all[name]; return read.state === 'read' && openFailures(read.value).length < read.value.failures.length; }))
     items.push(row('Service image check', 'Not available on this server; nothing to do', 'neutral'));
   return items;
@@ -2289,9 +2373,22 @@ export function restoreTestsWord(b: AppBackups): string {
   return tested === 0 ? 'No results in this record' : `${passed} of ${b.apps} apps passed`;
 }
 export const appBackupsFigure = (b: AppBackups) => ({ figure: `${b.apps_with_fresh_backup} of ${b.apps}`, caption: 'apps have a fresh backup' });
+// Copy notes follow the existing nightly-run reason; keep the two facts separate.
+const copyNotes = (a: AppBackup) => a.reason?.split('; ').filter(part => part.startsWith('retained copy ')) ?? [];
+export function withAppCopyNote(a: AppBackup, words: string, zone: string): string {
+  const notes = copyNotes(a);
+  if (!notes.length) return words;
+  const last = a.last_backup_at ? localTime(a.last_backup_at, zone) : '';
+  const checked = 'retained copy checked at ';
+  const details = notes.map(note => {
+    const localized = note.startsWith(checked) ? localTime(note.slice(checked.length), zone) : '';
+    return localized ? checked + localized : plain(note, 100);
+  });
+  return `${words}${last && !words.includes(last) ? `; last stored ${last}` : ''}; ${details.join('; ')}`;
+}
 function appBackupWord(a: AppBackup, zone: string): string {
   const last = a.last_backup_at ? localTime(a.last_backup_at, zone) : '';
-  const why = plain(a.reason, 60);
+  const why = plain(a.reason?.split('; ').filter(part => !part.startsWith('retained copy ')).join('; '), 60);
   switch (a.state) {
     case 'fresh': return `backed up ${last || 'at an unknown time'}`;
     case 'stale': return `last backup ${last || 'at an unknown time'}, more than 30 hours old`;
@@ -2299,7 +2396,7 @@ function appBackupWord(a: AppBackup, zone: string): string {
     case 'uncertain': return `outcome not known, the app may still be paused${why ? ` (${why})` : ''}${last ? `; last stored ${last}` : ''}`;
     case 'never': return 'no backup stored yet';
     case 'skipped': return `left out of backups on purpose${last ? `; last stored ${last}` : ''}`;
-    case 'unknown': return `backup age not known${last ? `; recorded ${last}` : ''}`;
+    case 'unknown': return copyNotes(a).length ? 'backup availability not known' : `backup age not known${last ? `; recorded ${last}` : ''}`;
     default: return 'backup in a state this console does not know';
   }
 }
@@ -2315,9 +2412,13 @@ function appTestWord(a: AppBackup, zone: string): string {
 export function appBackupTone(a: AppBackup): Tone {
   if (appFailed(a)) return 'failed';
   const t = a.last_restore_test;
-  if (a.state === 'skipped') return 'neutral';
+  const notes = copyNotes(a);
+  if (notes.some(note => note.startsWith('retained copy may be deleted'))) return 'attention';
+  if (a.state === 'skipped') {
+    return notes.some(note => note !== 'retained copy not checked' && note !== 'retained copy check older than two nights' && note !== 'retained copy check needs original store or key' && !note.startsWith('retained copy checked at ')) ? 'attention' : 'neutral';
+  }
   if (a.state !== 'fresh' || (!a.left_out_of_restore_tests && t && (t.state !== 'passed' || t.older_than_90_days || t.age_unknown))) return 'attention';
-  return t?.state === 'passed' ? 'ok' : 'neutral';
+  return 'neutral';
 }
 function appBackupsCard(all: All): Unbadged {
   return card('app-backups', 'App backups', ['care_status'], [], all, () => {
@@ -2334,12 +2435,11 @@ function appBackupsCard(all: All): Unbadged {
       row('Results from', `${localTime(b.observed_at, all.zone)}${b.run_in_progress ? ' · a run is in progress' : ''}${b.stale ? ' · old, or not whole' : ''}`, b.stale ? 'attention' : 'neutral'),
       ...utcProof('Results from', b.observed_at, all.zone),
       ...(b.files_unreadable ? [row('Results not read', counted(b.files_unreadable, 'server', 'servers'), 'attention')] : []),
-      ...b.listed.map(a => row(names.get(a.untrusted_app_name) ?? (plain(a.untrusted_app_name, 60) || 'an app'), [appBackupWord(a, all.zone), appTestWord(a, all.zone)].filter(Boolean).join(' · '), appBackupTone(a))),
+      ...b.listed.map(a => row(names.get(a.untrusted_app_name) ?? (plain(a.untrusted_app_name, 60) || 'an app'), [withAppCopyNote(a, appBackupWord(a, all.zone), all.zone), appTestWord(a, all.zone)].filter(Boolean).join(' · '), appBackupTone(a))),
     ];
     if (b.listed_omitted) rows.push(row('More apps', String(b.listed_omitted)));
     if (b.apps_not_on_these_servers) rows.push(row('Without results here', `${counted(b.apps_not_on_these_servers, 'app', 'apps')}: stopped, or on another server`));
-    const proven = b.apps > 0 && b.apps_with_fresh_backup === b.apps && b.apps_with_passed_restore_test === b.apps;
-    return { ...appBackupsFigure(b), rows, tone: worstTone([appBackupsNeed(value(all, 'care_status'))?.tone ?? (proven ? 'ok' : 'neutral'), ...rows.map(r => r.tone === 'ok' ? 'neutral' : r.tone)]) };
+    return { ...appBackupsFigure(b), rows, tone: worstTone([appBackupsNeed(value(all, 'care_status'))?.tone ?? 'neutral', ...rows.map(r => r.tone === 'ok' ? 'neutral' : r.tone)]) };
   });
 }
 
@@ -3800,6 +3900,7 @@ export type DokployAppItem = {
   appName: string;
   // Dokploy put it on another of its servers.
   elsewhere: boolean;
+  server: string;
   kind: 'application' | 'compose' | 'database';
   // What a database runs, such as postgres.
   engine: string;
@@ -3883,15 +3984,17 @@ export function parseDokployApps(all: All): DokployParsed {
       if (!object(raw)) continue;
       const svcEnv = dokployText(raw, ['untrusted_environment', 'environment', 'env'], 24) || env;
       const name = dokployText(raw, ['untrusted_name', 'name'], 48);
-      const appName = dokployText(raw, ['untrusted_app_name', 'app_name'], 48);
+      // Match the reader's 256-byte backup keys before shortening a display label.
+      const appName = dokployText(raw, ['untrusted_app_name', 'app_name'], 256);
       const id = dokployText(raw, ['untrusted_id', 'id'], 48);
-      const display = name || appName || id || (kind === 'compose' ? 'Compose service' : kind === 'database' ? 'Database' : 'Application');
+      const display = name || plain(appName, 48) || id || (kind === 'compose' ? 'Compose service' : kind === 'database' ? 'Database' : 'Application');
       const status = dokployText(raw, ['untrusted_status', 'status'], 24);
       const domains = dokployDomains(raw);
-      const dedupeKey = `${project.toLowerCase()}|${svcEnv.toLowerCase()}|${kind}|${(appName || display).toLowerCase()}`;
+      const server = raw.other_server === true ? dokployText(raw, ['untrusted_server_name'], 128) : '';
+      const dedupeKey = JSON.stringify([project.toLowerCase(), svcEnv.toLowerCase(), kind, appName || display.toLowerCase(), raw.other_server === true, server]);
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
-      (kind === 'database' ? databases : items).push({ project, env: svcEnv, name: display, appName, kind, engine: kind === 'database' ? dokployText(raw, ['untrusted_kind', 'kind'], 16) : '', domains, status, elsewhere: raw.other_server === true });
+      (kind === 'database' ? databases : items).push({ project, env: svcEnv, name: display, appName, kind, engine: kind === 'database' ? dokployText(raw, ['untrusted_kind', 'kind'], 16) : '', domains, status, elsewhere: raw.other_server === true, server });
     }
   };
   let projectCount = 0;
@@ -3916,9 +4019,16 @@ export function parseDokployApps(all: All): DokployParsed {
   return { items, databases, projectCount, note: staleNote };
 }
 
+// Dokploy may be on a different server from the reader. An app name can
+// identify a worker's stack or backup unless a local app owns that name.
+function preferLocal<T extends { appName: string; elsewhere?: boolean }>(items: T[]): T[] {
+  const here = new Set(items.filter(i => !i.elsewhere).map(i => i.appName));
+  return items.filter(i => !i.elsewhere || !here.has(i.appName));
+}
+
 // The name a person gave each Dokploy app, by the id Dokploy made for it. Without the read, nothing.
 export function dokployNames(all: All): Map<string, string> {
-  return new Map(parseDokployApps(all).items.filter(i => i.appName && i.name !== i.appName).map(i => {
+  return new Map(preferLocal(parseDokployApps(all).items).filter(i => i.appName && i.name !== i.appName).map(i => {
     const same = i.name.toLowerCase().includes(i.project.toLowerCase());
     return [i.appName, plain(same ? i.name : `${i.project} · ${i.name}`, 72)];
   }));
@@ -3935,10 +4045,12 @@ const slug = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, '-').re
 // A stack that Dokploy named by itself says nothing, so its image speaks for it.
 export const stackName = (s: GroupedStack) => /^compose-([a-z]+-)+[a-z0-9]{6}$/.test(s.stackKey) && s.images.length === 1 ? s.images[0]!.split('/').pop()!.split(':')[0]! || s.stackKey : s.stackKey;
 // The containers of each app: undefined where no container was read. `byName` names the stack of an app joined by its plain name.
-export type Joined<T> = { own: Map<T, GroupedStack[] | undefined>; byName: Map<T, string>; claimed: Set<GroupedStack> };
+export type Joined<T> = { own: Map<T, GroupedStack[] | undefined>; byName: Map<T, string>; claimed: Set<GroupedStack>; preferred: Set<T> };
 export function joinStacks<T extends { name: string; appName: string; elsewhere?: boolean }>(items: T[], seen: GroupedStack[] | undefined): Joined<T> {
-  const owner = new Map(seen?.map(s => [s, ownerOf(s.stackKey, items.map(i => i.appName))]));
-  const own = new Map(items.map(item => [item, item.appName ? seen?.filter(s => owner.get(s) === item.appName) : undefined]));
+  const preferred = new Set(preferLocal(items)), exact = new Set(items.map(i => i.appName));
+  const local = items.filter(i => !i.elsewhere).map(i => i.appName);
+  const owner = new Map(seen?.map(s => [s, exact.has(s.stackKey) ? s.stackKey : ownerOf(s.stackKey, local)]));
+  const own = new Map(items.map(item => [item, item.appName ? seen?.filter(s => preferred.has(item) && owner.get(s) === item.appName) : undefined]));
   const claimed = new Set([...own.values()].flatMap(stacks => stacks ?? []));
   const plainNames = (item: T) => new Set([slug(item.name), slug(item.appName.replace(/-[a-z0-9]{6}$/, ''))]);
   const byName = new Map<T, string>();
@@ -3952,7 +4064,7 @@ export function joinStacks<T extends { name: string; appName: string; elsewhere?
     byName.set(fits[0]!, stack.stackKey);
     claimed.add(stack);
   }
-  return { own, byName, claimed };
+  return { own, byName, claimed, preferred };
 }
 
 function dokployAppsCard(all: All): Unbadged {
@@ -4637,8 +4749,26 @@ export function recoveryPage(reads: Reads, zone = UTC): Page {
 // green: a card is neutral unless it needs a look. Packages, the release, the private network and
 // the host figures come from the server overview; the containers from the container list.
 
+function sudoUnknownCard(made: Unbadged, sources: (Envelope | undefined)[], part: Part): Unbadged {
+  const others: string[] = [];
+  for (const e of sources) {
+    if (!e || !Array.isArray(e.failures)) continue;
+    for (const f of e.failures) {
+      if (failedPart(f) === part && !(isPermissionFailureClass(f.class) && isLocalSudoSource(f.source))) {
+        const said = `${plain(f.source, 40)} ${plain(f.class, 24)}`.trim();
+        if (said && !others.includes(said)) others.push(said);
+      }
+    }
+  }
+  const note = others.length ? `${NOT_VISIBLE_WITHOUT_SUDO}; also: ${others.join(', ')}` : NOT_VISIBLE_WITHOUT_SUDO;
+  return {
+    ...made, tone: 'attention', figure: NOT_VISIBLE_WITHOUT_SUDO, caption: '', rows: [], note,
+    actions: [{ kind: 'refresh', label: 'Read again' }, ask(made.title, 'unknown', 'attention', NOT_VISIBLE_WITHOUT_SUDO, '', [], note)],
+  };
+}
+
 function packagesCard(all: All): Unbadged {
-  return card('packages', 'Packages', ['server_overview'], ['packages'], all, () => {
+  const made = card('packages', 'Packages', ['server_overview'], ['packages'], all, () => {
     const f = packagesOf(value(all, 'server_overview'));
     if (!f.known) return notKnown(`This server's packages are not known: ${f.why}.`);
     const p = f.p;
@@ -4655,12 +4785,25 @@ function packagesCard(all: All): Unbadged {
       row('Held back', held.known ? String(held.total) : 'Not known', held.known ? 'neutral' : 'attention'),
       row('Running kernel', kernel),
     ];
+    const support = section(value(all, 'server_overview'), 'support_window');
+    if (support.state === 'read' && support.value.known === true && support.value.os === 'debian') {
+      const summary = plain(support.value.summary, 200);
+      if (summary) {
+        const stale = support.value.snapshot_stale === true;
+        const tone: Tone = stale || support.value.phase === 'past-lts' || support.value.phase === 'past-regular' ? 'attention' : 'neutral';
+        rows.push(row('OS support', stale ? `${summary} (as of saved snapshot)` : summary, tone));
+        const limits = plain(support.value.limits, 240);
+        if (limits) rows.push(row('Support limits', limits, 'neutral'));
+      }
+    }
     // The server bounded a huge section to its count: everything else is left out.
     if (p.evidence_omitted === true) rows.push(row('Evidence', 'Left out by the server to bound its reply', 'attention'));
     // The installed list, and so its count, is read from dpkg: without it the count is not a claim.
     const installed = dpkgRead(p);
     return { figure: installed ? num(p.installed_count) : 'Not known', caption: installed && p.installed_count === 1 ? 'package installed' : 'packages installed', rows, tone: worstTone([...rows.map(r => r.tone), installed ? 'neutral' : 'attention']) };
   });
+  if (made.state === 'unknown' && all.server_overview.state === 'read' && partSudoHidden(all.server_overview.value, 'packages')) return sudoUnknownCard(made, [all.server_overview.value], 'packages');
+  return made;
 }
 
 // Docker's closed state words (facts/container_health.go). Neither arbitrary server text
@@ -4745,7 +4888,7 @@ function troubleRows(v: Containers, all: All): CardRow[] {
 }
 
 function containersCard(all: All): Unbadged {
-  return card('containers', 'Containers', ['container_list'], ['docker'], all, () => {
+  const made = card('containers', 'Containers', ['container_list'], ['docker'], all, () => {
     const v = value(all, 'container_list');
     const list = v.containers;
     // In selected-site mode the server lists one site's containers and says so: the count is that
@@ -4753,6 +4896,9 @@ function containersCard(all: All): Unbadged {
     const site = v.evidence_scope !== undefined && v.evidence_scope.complete !== true;
     const scope = site ? [row('Scope', 'The selected site only; the server may run more')] : [];
     if (!list.length) {
+      if (all.server_overview.state === 'read' && dockerSudoHidden(all.server_overview.value)) {
+        return { figure: NOT_VISIBLE_WITHOUT_SUDO, caption: '', rows: scope, tone: 'attention', note: NOT_VISIBLE_WITHOUT_SUDO };
+      }
       const health = containerHealthOf(v);
       if (health.state === 'read' && health.value.recorded && (health.value.not_inspected || health.value.omitted || health.value.in_trouble?.length))
         return notKnown('The container health report conflicts with the empty container list.');
@@ -4774,6 +4920,15 @@ function containersCard(all: All): Unbadged {
       } : {}),
     };
   });
+  const dockerSudo = (all.container_list.state === 'read' && sudoHidden(all.container_list.value, 'docker'))
+    || (all.server_overview.state === 'read' && sudoHidden(all.server_overview.value, 'docker'));
+  if (made.state === 'unknown' && dockerSudo) return sudoUnknownCard(made, [
+    all.container_list.state === 'read' ? all.container_list.value : undefined,
+    all.server_overview.state === 'read' ? all.server_overview.value : undefined,
+  ], 'docker');
+  if (made.state === 'unknown' && all.server_overview.state === 'read' && dockerAbsent(all.server_overview.value))
+    return { ...made, tone: 'neutral', figure: 'No Docker', caption: 'found on this server', rows: [], note: '', actions: [{ kind: 'refresh', label: 'Read again' }] };
+  return made;
 }
 
 // Which reader build answered: the label it reports for itself (reader_version), shown as it is,
@@ -4794,7 +4949,7 @@ function releaseCard(all: All): Unbadged {
 
 // The private network is Tailscale, as the snapshot recorded its service and preferences.
 function networkCard(all: All): Unbadged {
-  return card('private-network', 'Private network', ['server_overview'], ['network'], all, () => {
+  const made = card('private-network', 'Private network', ['server_overview'], ['network'], all, () => {
     const evidence = section(value(all, 'server_overview'), 'tailscale_evidence');
     if (evidence.state === 'odd') return notKnown('The server sent its private network evidence in a shape this console does not know.');
     if (evidence.state === 'absent') return { figure: 'Not known', caption: 'this server did not report its private network', rows: [], tone: 'attention' };
@@ -4816,6 +4971,8 @@ function networkCard(all: All): Unbadged {
     // Not observed, or observed and not running, needs a look.
     return { figure, caption: 'Tailscale, as last observed', rows, tone: worstTone([...rows.map(r => r.tone), !s.known || !s.running ? 'attention' : 'neutral']) };
   });
+  if (made.state === 'unknown' && all.server_overview.state === 'read' && partSudoHidden(all.server_overview.value, 'network')) return sudoUnknownCard(made, [all.server_overview.value], 'network');
+  return made;
 }
 
 // Disk, memory and load as siteworthy init recorded them with this snapshot (host_figures). They
@@ -4934,11 +5091,30 @@ function configuredSitesCards(all: All): Unbadged[] {
     const evidence = section(overview.value, 'configured_sites');
     if (evidence.state !== 'read') return notKnown('The saved web server configuration could not be read.');
     const v = evidence.value;
-    const rows = v.sites.map(site => row(plain(site.untrusted_name, 253) || 'Name not known', site.kind === 'wordpress' ? 'WordPress' : site.kind));
+    const rows = v.sites.map(site => {
+      const label = plain(site.untrusted_name, 253) || 'Name not known';
+      if (site.access === 'not-readable') return row(label, 'found, not readable by this account', 'attention');
+      return row(label, site.kind === 'wordpress' ? 'WordPress' : site.framework === 'laravel' ? ['Laravel', plain(site.framework_version, 24)].filter(Boolean).join(' ') : site.kind);
+    });
+    const unreadable = v.unreadable_folders ?? 0;
+    const hasUnreadableSite = v.sites.some(s => s.access === 'not-readable');
+    const configIncomplete = v.count_incomplete === true || v.collector_omitted > 0 || v.collector_failures > 0;
+    const foldersIncomplete = unreadable > 0 || hasUnreadableSite;
     rows.push(row('Configuration read', localTime(v.observed_at, all.zone)));
     if (v.total_observed > v.sites.length) rows.push(row('More observed sites', String(v.total_observed - v.sites.length)));
-    if (v.collector_omitted || v.collector_failures) rows.push(row('Coverage', 'The reader could check only part of the configuration.', 'attention'));
-    return { figure: String(v.total_observed), caption: 'site blocks in the saved web configuration', rows, tone: worstTone(rows.map(r => r.tone)) };
+    if (unreadable > 0) rows.push(row('Unreadable folders', `${unreadable} found, not readable by this account`, 'attention'));
+    const sudo = v.collector_failures > 0 && (unprivileged(overview.value) || hasSudoGap(overview.value));
+    if (v.collector_omitted) rows.push(row('Left out', `${v.collector_omitted} more than the reader lists`, 'attention'));
+    if (v.collector_failures) rows.push(row('Coverage', sudo ? `Web server files: ${NOT_VISIBLE_WITHOUT_SUDO.toLowerCase()}` : 'The reader could check only part of the configuration.', 'attention'));
+    if (foldersIncomplete) rows.push(row('Folder coverage', 'Some site folders could not be entered.', 'attention'));
+    const caption = configIncomplete
+      ? 'site blocks in the saved web configuration (count may be incomplete)'
+      : foldersIncomplete
+        ? 'site blocks in the saved web configuration (some site folders could not be entered)'
+        : 'site blocks in the saved web configuration';
+    // Zero is a count only when the whole configuration was read.
+    const unseen = !v.total_observed && configIncomplete;
+    return { figure: unseen ? sudo ? NOT_VISIBLE_WITHOUT_SUDO : 'Not known' : String(v.total_observed), caption: unseen ? '' : caption, rows, tone: worstTone([...rows.map(r => r.tone), configIncomplete || foldersIncomplete ? 'attention' : 'neutral']) };
   })];
 }
 
@@ -4961,6 +5137,11 @@ export function serverPage(reads: Reads, zone = UTC): Page {
     const evidence = section(o, 'tailscale_evidence');
     const t = evidence.state === 'read' ? evidence.value.prior_service_observation : undefined;
     if (t?.known && !t.running && t.load_state !== 'not-found') return { tone: worstTone(look.map(c => c.tone)), text: 'The private network is not running' };
+    if (hasSudoGap(o)) {
+      return look.length
+        ? { tone: worstTone(look.map(c => c.tone)), text: `${NOT_VISIBLE_WITHOUT_SUDO} · ${counted(look.length, 'card needs', 'cards need')} a look` }
+        : { tone: 'attention', text: NOT_VISIBLE_WITHOUT_SUDO };
+    }
     return look.length ? { tone: worstTone(look.map(c => c.tone)), text: `${counted(look.length, 'card needs', 'cards need')} a look` } : { tone: 'neutral', text: 'Nothing here needs a look' };
   });
   return { tab: 'server', title: 'Server', scope: scopeLine(reads, all), headline, limits: LIMITS, cards };

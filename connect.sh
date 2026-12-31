@@ -13,7 +13,7 @@
 # host key, writes the SSH settings and one connection per site, and checks
 # each site. Until a site answers, it records the site as waiting for its key
 # and ends on a summary with the two lines to send back. It is safe to run again.
-# See README.md beside this file.
+# See SETUP.md beside this file.
 set -eu
 umask 077
 LC_ALL=C
@@ -58,7 +58,7 @@ if [ "${1-}" = --client ]; then
         *[![:print:]]* | *'"'* | *"'"* | *'\'* | *'$'* | *'{'* | *'}'*)
             stop 'the kit path must use printable ASCII without quotes, backslashes, dollar signs or braces' ;;
     esac
-    launcher=$kit/siteworthy/bin/siteworthy-mcp
+    launcher=$kit/siteworthy/scripts/siteworthy-mcp
     [ -f "$launcher" ] || stop 'run connect.sh from the unpacked kit folder; the plugin is not beside it'
 
     case $2 in
@@ -130,7 +130,7 @@ case ${1-} in
         [ "$#" -eq 5 ] || stop 'usage: sh connect.sh --prepare-reader NAME SERVER_IPV4 PORT MEMBER_IPV4'
         base=$(dirname -- "$0")/siteworthy
         helper=$base/claude/reader_invite.py
-        [ -f "$helper" ] && [ -f "$base/bin/siteworthy-mcp" ] || stop 'the connection kit is incomplete'
+        [ -f "$helper" ] && [ -f "$base/scripts/siteworthy-mcp" ] || stop 'the connection kit is incomplete'
         python3 -I -B "$helper" prepare "$2" "$3" "$4" "$5" || exit 2
         printf '%s\n' 'Public key prepared locally. No server access was granted or checked.' \
             'Privately give the owner only the public line. Verify server --listen and member --tailnet independently.' \
@@ -156,7 +156,7 @@ case ${HOME-} in
 esac
 command -v ssh >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1 ||
     stop 'ssh and ssh-keygen are required'
-launcher=$(dirname -- "$0")/siteworthy/bin/siteworthy-mcp
+launcher=$(dirname -- "$0")/siteworthy/scripts/siteworthy-mcp
 [ -f "$launcher" ] || stop 'run connect.sh from the unpacked kit folder; the plugin is not beside it'
 
 # The invite: one "reader <address> <port> ssh-ed25519 <key>" line and one
@@ -264,7 +264,7 @@ for name in $names; do
 done
 python3 -I -B "$helper" waiting "$server" "$names" "$waiting" || exit 2
 if [ -z "$waiting" ]; then
-    printf '\nConnected. Install the plugin next; README.md beside this script has the steps.\n'
+    printf '\nConnected. Install the plugin next; SETUP.md beside this script has the steps.\n'
     exit 0
 fi
 if [ "$club" = yes ]; then
@@ -288,6 +288,6 @@ printf '  - A key for the reader, ~/.ssh/%s. Its private half stays here.\n' "$k
 printf "  - The server's identity, pinned, and a connection for %s.\n\n" "$sites"
 printf 'Only if the server owner needs these two lines, send them privately.\n\n'
 printf '  key: %s\n  address: %s\n\n' "$public" "$mine"
-printf 'You can install the plugin now. See README.md beside this script.\n'
+printf 'You can install the plugin now. See SETUP.md beside this script.\n'
 printf 'Check the connection and access with the server owner, then run this command again.\n'
 exit 1

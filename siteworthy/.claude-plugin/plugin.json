@@ -1,22 +1,31 @@
 {
   "name": "siteworthy",
-  "version": "0.33.0",
+  "version": "0.34.0",
   "description": "Ask Figaro to check a public website for free. See security, speed, accessibility and SEO findings. Invited teams can also read saved hosting inventory and review backup and restore evidence.",
-  "author": { "name": "Mason James" },
+  "author": { "name": "Mason James", "url": "https://siteworthy.dev" },
+  "homepage": "https://siteworthy.dev",
+  "repository": "https://github.com/masonjames/siteworthy-plugins",
+  "keywords": ["wordpress", "hosting", "backups", "monitoring", "website-audit", "seo", "accessibility", "security"],
+  "icon": "./assets/icon.svg",
+  "documentationUrl": "https://docs.siteworthy.dev/connect/claude/",
+  "supportUrl": "https://siteworthy.dev/support",
+  "privacyPolicyUrl": "https://siteworthy.dev/privacy",
+  "termsOfServiceUrl": "https://siteworthy.dev/terms",
+  "network": { "hosts": ["scan.siteworthy.dev", "account.siteworthy.dev"] },
   "hooks": "./claude/hooks.json",
   "mcpServers": {
     "siteworthy": {
       "command": "sh",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-app"],
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/siteworthy-app"],
       "env": {"SITEWORTHY_CLIENT": "claude"}
     },
     "siteworthy-scan": {
       "command": "sh",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-scan"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/siteworthy-scan"]
     },
     "siteworthy-changes": {
       "command": "sh",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/bin/siteworthy-changes"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/siteworthy-changes"]
     }
   }
 }

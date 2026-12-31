@@ -24,14 +24,14 @@ once. A decline, silence or a change of subject ends the offer. Never claim a sc
 Proceed only with permission to save the report and send email. Use
 `save_report` only if offered for that report. Otherwise, with a supported launcher
 and configured service, they can run
-`sh <plugin root>/bin/siteworthy-mcp --daily-email <site> <observed_at>`
+`sh <plugin root>/scripts/siteworthy-mcp --daily-email <site> <observed_at>`
 privately using the actual hostname and UTC report time. Say when this
 path is unavailable. Do not request email or service settings then.
 Sending a link does not start checks. Confirm the email if needed and open
 the private report to choose **Start or manage daily checks**.
 
 For local week answers, the person can run
-`sh <plugin root>/bin/siteworthy-mcp --connect-week` in their terminal.
+`sh <plugin root>/scripts/siteworthy-mcp --connect-week` in their terminal.
 Enter the read-only week link only at its hidden prompt. Never ask for a
 link or token in chat, a command argument or a tool.
 
@@ -41,7 +41,7 @@ link or token in chat, a command argument or a tool.
 the window elapsed. “Your week for <site> is ready” means today's summary
 was verified. None alone proves all seven checks ran. For a requested
 week with access, explain that the service records a visit. With permission,
-use `sh <plugin root>/bin/siteworthy-mcp --week` if
+use `sh <plugin root>/scripts/siteworthy-mcp --week` if
 available. Give the returned verdict and first recommendation verbatim.
 Point to **Your week** in the console only if it is shown. For an unreadable
 week, use the launcher's next step. With no local access direct them to

@@ -27,7 +27,7 @@ _SPEC = importlib.util.spec_from_file_location("siteworthy_launcher", Path(__fil
 launcher = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(launcher)
 
-LAUNCHER = "sh " + shlex.quote(str(Path(__file__).resolve().parent.parent / "bin/siteworthy-mcp"))
+LAUNCHER = "sh " + shlex.quote(str(Path(__file__).resolve().parent.parent / "scripts/siteworthy-mcp"))
 TOOL = re.compile(r"[a-z][a-z0-9_]{0,63}")
 ARGUMENT = re.compile(r"([a-z][a-z0-9_]{0,63})=(.*)", re.S)
 # Digits in these stay text. Any other whole number is sent as a number.

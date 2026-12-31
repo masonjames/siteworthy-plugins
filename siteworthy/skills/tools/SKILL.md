@@ -22,7 +22,7 @@ Only when asked to check local settings, with a known launcher and
 permitted shell, use this command.
 
 ```sh
-sh <plugin root>/bin/siteworthy-mcp --tools
+sh <plugin root>/scripts/siteworthy-mcp --tools
 ```
 
 `Siteworthy tools:` lines cover Claude Code, Claude desktop and Codex.
@@ -87,6 +87,6 @@ After installation, start a new session to load the tool.
 
 Honor a no throughout this conversation. Never promise persistence or
 ask for shell access. Only when asked how to save a choice, explain
-`sh <plugin root>/bin/siteworthy-mcp --tools-remember cloudflare=no`
+`sh <plugin root>/scripts/siteworthy-mcp --tools-remember cloudflare=no`
 in their own terminal. Use `vercel` or `github` as appropriate and
 `=ask` to allow offers again.

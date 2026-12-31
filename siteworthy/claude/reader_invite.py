@@ -314,23 +314,29 @@ Host {self.host}
                 "this computer has a single connection file; move it to ~/.config/siteworthy/connections/<name> first")
         files = self.render(address, port, host_key.encode())
         # Only --use-club-key and --server-connect save an unnamed reader-only account.
-        club = any(site.endswith(":siteworthy-club-reader") for site in sites) or action == "club"
+        # --server-connect also saves a named one: a second server, or (login) a server
+        # where the reader runs in the person's own account.
+        named = bool(self.server) and action in ("club", "login")
+        club = any(site.endswith(":siteworthy-club-reader") for site in sites) or action in ("club", "login")
         existing = any(present(path) for path in files)
         if club:
             # The Club installer enrolls this dedicated pair before creating
             # its host key. Never infer permission to reuse a loose pair.
-            require(not self.server and len(sites) == 1 and action in ("club", "setup")
-                    and sites[0].partition(":")[2] in CLUB_ACCOUNTS
-                    and club_address(address) and int(port) >= 1024
-                    and port != "3000" and base64.b64decode(host_key.split()[1], validate=True).startswith(ED25519),
+            name, _, account = sites[0].partition(":")
+            require((named and name == self.server or not self.server and action in ("club", "setup")) and len(sites) == 1
+                    and (account not in (*CLUB_ACCOUNTS, "root") if action == "login" else
+                         account in CLUB_ACCOUNTS and int(port) >= 1024 and port != "3000")
+                    and club_address(address) and base64.b64decode(host_key.split()[1], validate=True).startswith(ED25519),
                     "use the verified two-line Club invitation")
-            require(existing or action == "club",
+            require(existing or action != "setup",
                     "verify the enrolled Club key and invitation before first use with --use-club-key")
             require(present(self.key) and present(self.pub), "the pre-created Club reader pair is required")
             # A saved scan, a sign-in or a voice choice may already be here. Another
             # reader may not: its files and this one's cannot share a computer account.
-            require(existing or not self.reader_state(),
-                    "this account already reads another server. Connect the new one from a separate computer account")
+            require(existing or named or not self.reader_state(),
+                    "this computer already reads another server. Give the new one a short name: run "
+                    "--existing-server-command <short name>, then --server-connect with that name")
+            require(not named or not present(self.pending), "this name belongs to a pending reader")
         elif action == "finish":
             require(sites == (self.server + ":siteworthy-reader-only",) and present(self.pending),
                     "there is no matching pending reader. Use the ordinary invite to recheck an established connection")
@@ -345,7 +351,7 @@ Host {self.host}
         if existing:
             require(all(present(path) for path in (*files, self.key, self.pub)))
             require(all(read(path) == data for path, data in files.items()))
-        if existing or action == "club":
+        if existing or action in ("club", "login"):
             public = public_key(self.key, anonymous=not self.server)
             require(not club or public != host_key.encode())
         profiles = dict(site.split(":") for site in sites)
@@ -435,7 +441,7 @@ if __name__ == "__main__":
             if sys.argv[1] == "prepare":
                 require(len(sys.argv) == 6)
                 print(reader.prepare(*sys.argv[3:]).decode("ascii"))
-            elif sys.argv[1] in ("setup", "finish", "club"):
+            elif sys.argv[1] in ("setup", "finish", "club", "login"):
                 require(len(sys.argv) >= 8)
                 print(reader.setup(*sys.argv[4:], action=sys.argv[1], member=sys.argv[3]))
             else:

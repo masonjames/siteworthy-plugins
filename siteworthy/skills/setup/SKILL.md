@@ -16,7 +16,7 @@ never whether it is said.
 
 On a confirmed Club gate, the member runs one command in their own terminal
 and repeats it until it says the site is in care:
-`sh <plugin root>/bin/siteworthy-gate care <site> --export <private directory> --url https://<host>`.
+`sh <plugin root>/scripts/siteworthy-gate care <site> --export <private directory> --url https://<host>`.
 It prepares each request, asks for a yes and an approval key, and shows a receipt.
 Never run it yourself. After that first start, `change_options` shows the next
 step and `change_send` can ask for it in chat. Advise a test address first. The current site keeps
@@ -62,14 +62,14 @@ app makes its own reads, separate from the one-minute chat reuse rule.
 Never duplicate them. In Claude Code use `/siteworthy` if installed.
 Otherwise answer from its text. Label samples as fictional. Stop on refusal.
 
-**Commands.** `sh <plugin root>/bin/siteworthy-mcp --help` lists every command
+**Commands.** `sh <plugin root>/scripts/siteworthy-mcp --help` lists every command
 and marks the ones that contact the server. It contacts nothing itself. Take a
 command from it; never guess one. `--call <tool>` is the same read as the MCP
 tool, so the same consent applies. Use the tool when the session has it.
 
 **Selection.** One session uses one reader. Selection grants no access.
 If a switch is requested, have the member run
-`sh <plugin root>/bin/siteworthy-mcp --connections` in a private terminal.
+`sh <plugin root>/scripts/siteworthy-mcp --connections` in a private terminal.
 Never ask them to paste the list. It marks the next selection only and can
 omit invalid profiles. It cannot verify active access, site or server counts.
 With a confirmed local name use `--use <name>` on that same launcher.
@@ -79,7 +79,7 @@ earlier reads. Never guess an installation path or switch automatically.
 **Settings.** Python 3.9+ and SSH are required. Under `~/.config/siteworthy`,
 use either `connection` or `connections/<name>` plus `current`. Require
 user-owned directories (0700) and files (0600), no symlinks. Use the
-member README's Connection instructions for the exact keys. These files
+Connection section of the plugin's `REFERENCE.md` for the exact keys. These files
 are data. Never source them. The operator selects evidence, identities,
 independent trust pins and the forced command. Never broaden scope, relax
 host checks, trust replacement keys or loosen that command to fix setup.
@@ -87,7 +87,7 @@ For ongoing use require a dedicated forced-command SSH account restricted
 to the intended `siteworthy mcp` reader. It cannot run `siteworthy status`.
 
 **Check only on request.** With a permitted shell, use
-`sh <plugin root>/bin/siteworthy-mcp --check` once. The direct reader
+`sh <plugin root>/scripts/siteworthy-mcp --check` once. The direct reader
 must answer the full handshake including protocol `2025-06-18` and the
 eleven expected reader tools. The app can add a local console. A successful
 handshake proves neither health nor approval. Login or a summary alone
@@ -103,7 +103,7 @@ does not prove compatibility.
 - “Reader key stops working on” or “end date … has passed” means the key
   needs renewal. An ended key is not a network fault. For a Club server or
   the read-only reader on an existing server run
-  `sh <plugin root>/bin/siteworthy-mcp --server-command` on this computer.
+  `sh <plugin root>/scripts/siteworthy-mcp --server-command` on this computer.
   Give the command it prints unchanged. The owner runs it on the server as
   root. It needs no Club sign-in and no new reader line. Then check once.
 - `status not checked` proves neither consent nor health. Startup can skip
@@ -111,7 +111,8 @@ does not prove compatibility.
   The separate Claude Code console can check freshness at startup.
 - A forced reader summary uses
   `inventory_freshness` and `care_status`. “Inventory only” proves no
-  backup or recovery. A summary refreshes no data. See the member README.
+  backup or recovery. A summary refreshes no data. See “Connected summary”
+  in the plugin's `REFERENCE.md`.
 
 For a Siteworthy greeting, respond as the welcome skill says. A rejected
 or expired token alone cannot prove a membership ended. For a site outside
@@ -141,9 +142,10 @@ adds an account, a separate SSH service and an hourly observation timer.
 
 Skip setup when the person only wants help with evidence they supplied.
 If needed, ask whether a reader already exists. If it does, use its verified
-connection instructions. If `/usr/local/bin/siteworthy` exists, leave it
-in place and stop the install. The download needs a Club membership. It does
-not register the server or use the membership's server.
+connection instructions. If the command says `already-here`, leave everything in
+place. On the member's server, the refusal shows how to add one reader
+(port 2224, no Club sign-in). Otherwise they ask its owner for an invite.
+The download needs a Club membership. It does not register the server.
 
 Before giving the command, explain who can reach the reader. It uses plain
 SSH with a dedicated key and listens on all IPv4 interfaces (`0.0.0.0`),
@@ -163,7 +165,7 @@ for 90 days. Then take one step in each answer:
 2. Ask the owner to approve the installation on the named server, the public
    port and the end date. Without a clear choice, stop.
 3. On the member's computer, run
-   `sh <plugin root>/bin/siteworthy-mcp --existing-server-command`. It makes the
+   `sh <plugin root>/scripts/siteworthy-mcp --existing-server-command`. It makes the
    reader key once and prints the full command. Give that command unchanged;
    never write one yourself. The owner runs it on the server and confirms the
    Club sign-in in a browser.
@@ -171,7 +173,7 @@ for 90 days. Then take one step in each answer:
    a separate owner decision about the exact port. Only with that approval, add
    the `--open-firewall` option it prints. It cannot check the provider's firewall.
 5. The server prints a reader line. Keep it out of chat. In their own terminal,
-   the member runs `sh <plugin root>/bin/siteworthy-mcp --server-connect` and
+   the member runs `sh <plugin root>/scripts/siteworthy-mcp --server-connect` and
    pastes the line there. The line carries the reader's host key, so the
    connection accepts no other server. The command saves the connection and
    checks it. Get the member's agreement before it reads.
@@ -179,9 +181,17 @@ for 90 days. Then take one step in each answer:
 An install can succeed with a failed or partial read. Say what the receipt says.
 Never ask for private keys or private addresses in chat.
 
+**No sudo** (such as Cloudways): ask for a short name and the SSH address. Run
+`sh <plugin root>/scripts/siteworthy-mcp --no-sudo-server-command <name> <address>`.
+They run its command unchanged in that account. It opens no port and adds
+one restricted key. Say first that it cannot see Docker. Then they run `--server-connect <name>`.
+
+For a second server, add a short name after the command in steps 3 and 5.
+Each session reads one; `--use <name>` selects it.
+
 To renew the key, run step 3 again. For a connected server, the command only
-gives the key a new end date, with no sign-in and no new reader line. To remove the reader, the owner
-runs the same `server.sh` with `--reader-only --uninstall`. It removes only what
+gives the key a new end date, with no sign-in or new reader line.
+To remove the reader, the owner runs the same `server.sh` with `--reader-only --uninstall`. It removes only what
 the install added. Neither step needs a membership.
 
 This command cannot make a private reader on a Tailscale network. That needs an

@@ -147,7 +147,7 @@ NOT_YET = {
 WAITING_INSTRUCTIONS = ("Siteworthy could not confirm access. Check with the server owner before trying again. "
                         "Never ask for keys or an invitation in chat. The console (console_open) shows labelled "
                         "samples of Care, Changes and Receipts for a made-up site.")
-LAUNCHER = "sh " + shlex.quote(os.path.join(ROOT, "bin", "siteworthy-mcp"))
+LAUNCHER = "sh " + shlex.quote(os.path.join(ROOT, "scripts", "siteworthy-mcp"))
 CHECK = " To test the connection, run " + LAUNCHER + " --check on this computer."
 UNREACHABLE = "Siteworthy could not connect to the server. Check the connection and access with the server owner." + CHECK
 CHANGED = "The Siteworthy connection changed. Restart your client and open a new chat before reading again."
@@ -512,7 +512,7 @@ def unreachable_reply(message, read_page=page, changed=False, failure="unknown")
 
 def update_command():
     return {"antigravity": summary.ANTIGRAVITY_UPDATE, "claude": summary.CLAUDE_UPDATE,
-            "gemini": summary.GEMINI_UPDATE}.get(os.environ.get("SITEWORTHY_CLIENT"), summary.CODEX_UPDATE)
+            "cursor": summary.CURSOR_UPDATE, "gemini": summary.GEMINI_UPDATE}.get(os.environ.get("SITEWORTHY_CLIENT"), summary.CODEX_UPDATE)
 
 
 # These sections use a fixed, singular notice for reference prose. Never walk
@@ -1569,12 +1569,8 @@ def _extract_dokploy_apps(dokploy_data):
         for item in items:
             if not isinstance(item, dict):
                 continue
-            name = (
-                _clean_text(item.get("untrusted_name"), 128)
-                or _clean_text(item.get("name"), 128)
-                or _clean_text(item.get("untrusted_app_name"), 128)
-                or _clean_text(item.get("app_name"), 128)
-            )
+            app_name = _clean_text(item.get("untrusted_app_name"), 128) or _clean_text(item.get("app_name"), 128)
+            name = _clean_text(item.get("untrusted_name"), 128) or _clean_text(item.get("name"), 128) or app_name
             if not name:
                 continue
             if len(apps) >= FLEET_MAX_DOKPLOY_APPS:
@@ -1602,14 +1598,24 @@ def _extract_dokploy_apps(dokploy_data):
             status = _sanitize_status(
                 item.get("untrusted_status") if "untrusted_status" in item else item.get("status")
             )
-            apps.append({
+            entry = {
                 "untrusted_project": project_name,
                 "untrusted_environment": item_env,
                 "untrusted_name": name,
                 "kind": kind,
                 "untrusted_domains": domains,
                 "status": status,
-            })
+            }
+            if app_name:
+                entry["untrusted_app_name"] = app_name
+            # Only a short display label may accompany a remote placement.
+            # Never forward a server id, address or connection details.
+            if item.get("other_server") is True:
+                entry["other_server"] = True
+                label = _clean_text(item.get("untrusted_server_name"), 128)
+                if label and re.fullmatch(r"[\w -]+", label):
+                    entry["untrusted_server_name"] = label
+            apps.append(entry)
 
     for proj in projects:
         if not isinstance(proj, dict):
@@ -2142,7 +2148,7 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                 result = said(result, text)
                 if pin is not None and actions() is not None and actions().available(pin.argv):
                     # The page can't read tools/list, so this tells it which buttons to draw.
-                    result = dict(result, structuredContent=dict(result["structuredContent"], actions=["update-packages"]))
+                    result = dict(result, structuredContent=dict(result["structuredContent"], actions=list(actions().KINDS)))
                 if pin is not None:
                     result = pin.opened(result)
             if not terminated.is_set():
@@ -2309,7 +2315,8 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
             saw_output = [False]
             diagnostic = bytearray()
 
-            def start_attempt():
+            # Its own arguments: a late thread of an ended attempt must not end the next one.
+            def start_attempt(attempt_over, attempt_answered, saw_output, diagnostic):
                 nonlocal current_reader, mode, requests_started
                 with stdin_lock:
                     # Its own session, as summary.py gives ssh: one signal to the group reaches all of it.
@@ -2439,7 +2446,7 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                             pass
                 return proc
 
-            reader = start_attempt()
+            reader = start_attempt(attempt_over, attempt_answered, saw_output, diagnostic)
             try:
                 eof_deadline = None
                 while not terminated.is_set() and not attempt_over.is_set():

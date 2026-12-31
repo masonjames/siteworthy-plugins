@@ -57,7 +57,7 @@ cannot establish that path. Stop if it is unclear.
   from `change_options`. Only their yes in its form and their own key send it.
   Never answer the form for them or ask for a PIN or passphrase.
   Only the operator runs `siteworthy-gate run <name> --request <file>`,
-  or `siteworthy-gate care <site>`, checks the fields and confirms in
+  `siteworthy-gate redeploy` or `siteworthy-gate care <site>`, checks the fields and confirms in
   their terminal. Never run these, `export-upload`, sign, or use their
   approval key yourself. A hardware security key is safer than a software
   key. Only a checked gate record

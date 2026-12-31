@@ -46,12 +46,12 @@ def main(argv=None):
     parser.add_argument("--verify", action="store_true", help="check the launcher and the kit's neutral skill files")
     args = parser.parse_args(argv)
 
-    launcher = args.kit_dir / "siteworthy/bin/siteworthy-mcp"
+    launcher = args.kit_dir / "siteworthy/scripts/siteworthy-mcp"
     skills = args.kit_dir / "skills"
     if args.verify:
         try:
             if not launcher.is_file():
-                parser.error("kit is missing siteworthy/bin/siteworthy-mcp")
+                parser.error("kit is missing siteworthy/scripts/siteworthy-mcp")
             for name in sorted(kit_skills(args.kit_dir)):
                 if not (skills / name / "SKILL.md").is_file():
                     parser.error(f"kit is missing skills/{name}/SKILL.md")

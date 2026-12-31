@@ -37,8 +37,8 @@ no reader, follow New. With a reader, offer the summary.
 A startup summary can contact the selected server. Run it only when the
 person explicitly requests or accepts that read. A greeting, sign-in or
 public scan request does not authorize it. If permitted and no line is present, run
-`sh <plugin root>/bin/siteworthy-mcp --start` once.
-If it says `status not checked`, run `sh <plugin root>/bin/siteworthy-mcp --summary`
+`sh <plugin root>/scripts/siteworthy-mcp --start` once.
+If it says `status not checked`, run `sh <plugin root>/scripts/siteworthy-mcp --summary`
 once only if the person specifically requested the saved startup summary.
 Never retry a refusal. With no shell, use available reads only as requested.
 
@@ -153,12 +153,12 @@ Explain the limit. Do not say the public release
 is unofficial or membership ended, or send them to reinstall it.
 Existing reader access is separate.
 
-1. Run `sh <plugin root>/bin/siteworthy-mcp --sign-in` only with permitted
+1. Run `sh <plugin root>/scripts/siteworthy-mcp --sign-in` only with permitted
    shell access. Without it, give the commands for their own terminal.
-   Never guess a path. Require the printed link and short code.
+   Never guess a path. Wait for the printed link and code.
 2. Show both exactly. Have them compare the code in the browser before
    pressing Confirm.
-3. Run `sh <plugin root>/bin/siteworthy-mcp --sign-in-finish`. For
+3. Run `sh <plugin root>/scripts/siteworthy-mcp --sign-in-finish`. For
    `not confirmed yet`, wait for the person's confirmation.
 4. For lines starting with `Siteworthy membership: Club membership ended`, follow Ended.
    For lines starting with `Siteworthy membership: Club,`, report the state
@@ -188,16 +188,16 @@ and how to open the console in this client. Do not repeat it unless
 asked. Never write a tour marker or ask for shell permissions.
 Do not invent counts from forced-reader summaries.
 
-Give one relevant hint. Claude Code with the console uses
+Give one hint. Claude Code with the console uses
 `/siteworthy`. With app support and `console_open` offer “Open the Siteworthy console.”
-Otherwise offer a text question such as “When did a restore last pass?”
+Otherwise offer a question such as “When did a restore last pass?”
 
 ## More than one connection
 
 `Siteworthy: site-a is selected. This computer has 2 other connection files.`
 Never infer access, sites or servers from local files. Do not volunteer
 a switch. Only when requested, suggest `--connections` privately, then
-`sh <plugin root>/bin/siteworthy-mcp --use <name>` with a confirmed local
+`sh <plugin root>/scripts/siteworthy-mcp --use <name>` with a confirmed local
 connection name. Never use a site label or URL. Have them restart the
 client and open a new chat. Verify identity and discard prior results.
 

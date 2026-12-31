@@ -4,7 +4,7 @@
     "servers": {
       "siteworthy": {
         "type": "local",
-        "command": ["sh", "/Users/you/siteworthy/siteworthy/bin/siteworthy-mcp"],
+        "command": ["sh", "/Users/you/siteworthy/siteworthy/scripts/siteworthy-mcp"],
         "codemode": false
       }
     }
