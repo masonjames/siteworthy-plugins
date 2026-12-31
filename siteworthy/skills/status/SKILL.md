@@ -89,9 +89,9 @@ you checked and that you made no changes.
 
 ## Command Center, fleet and other evidence
 
-See [host details](references/host-details.md) (`dokploy_live`, `session_activity`). Leave unverified ones unknown.
+See [host details](references/host-details.md) (`dokploy_live`, `log_search`, `session_activity`). Unverified ones stay unknown.
 
-- **Incidents**: Lead with every row of `sre_diagnosis.incidents` or `open_incidents`. If any exist, call `incident_list`, then `incident_get` (top `id`). Stale evidence is not current. Report `recovery_proof.sentence` (server copy proves no site) and `coverage_gaps[]` (unknown, never healthy).
+- **Incidents**: Lead with every row of `sre_diagnosis.incidents` or `open_incidents`. If any, call `incident_list`, then `incident_get` (top `id`). Stale evidence is not current. Report `recovery_proof.sentence` (server copy proves no site) and `coverage_gaps[]` (unknown, never healthy).
 - **4-ring cooldown & policy (`stack_updates`)**: Report `stack_updates` only when present; else unknown or not enrolled. Show observed ring order (never invent topology), separate cooldown holds from explicit Emergency CVE fast-track, and state declared policy (R1/R2 after soak; R3 reboots/DB migrations human-gated). Cooldown eligibility is not approval; never bypass or apply.
 - **Care economics (`care_cost`)**: Report `month`, `run_count`, finite `compute_usd` (unknown ≠ `$0`), `operator_minutes`, subscriptions, renewals, `stale` and `notice`. Not billing; if absent, say why.
 - **WordPress & Reprint**: Use `wp_fleet`, `fleet_summary` or `container_list`. Offer read-only Playground preview (`siteworthy reprint`) only when that site's restore is proven; run only when the operator asks. Never claim ran or approved.

@@ -161,7 +161,7 @@ append_unique() {
 # Probe commands redirect stdin from /dev/null so child processes can never
 # consume the script stream when invoked via curl ... | sh.
 # JSON fields verified against Claude Code (`claude plugin list --json`) and
-# Codex (`codex plugin list --json`).
+# Codex (`codex plugin list --marketplace siteworthy-agents --json`).
 
 # Read each list once for the menu, including the two Claude entries sharing
 # one account. A failed probe cannot be treated as an empty installation.
@@ -207,7 +207,8 @@ probe_codex() {
           END { exit !found }
         ' || return 1
     fi
-    CODEX_PLUGINS=$(codex plugin list --json </dev/null 2>/dev/null) || return 1
+    # Without the marketplace, codex first downloads its whole public catalog and can hang.
+    CODEX_PLUGINS=$(codex plugin list --marketplace "$CODEX_MARKETPLACE" --json </dev/null 2>/dev/null) || return 1
     case $CODEX_MARKETS:$CODEX_PLUGINS in *'"marketplaces"'*:*'"installed"'*) ;; *) return 1 ;; esac
     printf '%s\n' "$CODEX_PLUGINS" | awk -v RS='}' '
       /"pluginId"[[:space:]]*:[[:space:]]*"siteworthy@siteworthy-agents"/ &&
@@ -661,9 +662,9 @@ install_client() {
             printf 'Skipped Antigravity. Check agy plugin list --json for a disabled or duplicate Siteworthy plugin, a failed check or unsupported output. Your existing setup stays in place.\n' >&2
             return 1
         fi
-        case $1 in claude-*) _cli=claude ;; *) _cli=codex ;; esac
-        printf 'Skipped %s. Check %s plugin marketplace list --json and %s plugin list --json. Local kits and disabled plugins stay in place.\n' \
-            "$(client_label "$1")" "$_cli" "$_cli" >&2
+        case $1 in claude-*) _cli=claude _only='' ;; *) _cli=codex _only=" --marketplace $CODEX_MARKETPLACE" ;; esac
+        printf 'Skipped %s. Check %s plugin marketplace list --json and %s plugin list%s --json. Local kits and disabled plugins stay in place.\n' \
+            "$(client_label "$1")" "$_cli" "$_cli" "$_only" >&2
         return 1
     fi
     case $1 in

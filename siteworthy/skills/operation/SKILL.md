@@ -48,6 +48,9 @@ A plan or membership label cannot establish the route.
 - On a confirmed Club gate, read `change_options` for "what can we safely do
   next?". Name the stop condition and way back that it gives. Check
   `incident_list` first. `change_send` asks the operator, whose own key signs.
+  For Ubuntu updates, `action_plan` shows the exact change and `action_start`
+  opens the approval window on the operator's computer. Start it only when they
+  ask to go on, once. Say `uncertain` as it is, and never start it again.
   Without these tools only the operator runs
   `siteworthy-gate run <name> --request <file>` in their terminal. Never
   substitute direct approval.

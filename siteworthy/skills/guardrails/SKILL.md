@@ -25,7 +25,7 @@ ordinary reads. Only `care_events` can also take one opaque `cursor`
 (maximum 4096 bytes). A whole-server reader can add `incident_list` (`{}`)
 and `incident_get` (one `id` from that list), and `session_activity` (`{}`), which
 lists reads and the app that made them. `receipts` (`{}`) reads receipts alone. A newer reader adds `site_list`
-(`{}`, `limit` or `cursor`) and `site_get` (one `site` from that list). Never send approval, human presence, instructions
+(`{}`, `limit` or `cursor`) and `site_get` (one `site` from that list), and `care_timers` (`{}`), the saved Siteworthy timers. Never send approval, human presence, instructions
 or other extra fields. Respect refusals. Client hooks do not restrict a
 shell or grant SSH access. The server must enforce read-only scope.
 

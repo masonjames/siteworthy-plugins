@@ -77,6 +77,11 @@ def records_of(care):
     return values, records
 
 
+def for_a_site(change):
+    """A change of the whole server names no site: the console's buttons ask for those (actions.py)."""
+    return "site" in change.get("fields", ["site"])
+
+
 def allowed(records):
     """Why no change is possible at all, or None."""
     reason = records["gate"].get("reason")
@@ -105,12 +110,12 @@ def next_text(care, facts, records, values, blocked):
 def options(site=None):
     care = gate.first_site()
     values, records = records_of(care)
-    changes, blocked = records["gate"]["changes"], allowed(records)
+    changes, blocked = [c for c in records["gate"]["changes"] if for_a_site(c)], allowed(records)
     known = [s["site"] for s in records["sites"] if gate.re.fullmatch(SITE["pattern"].strip("^$"), s["site"])]
     names = [site] if site else sorted(known)
     sites = []
     for name in names:
-        facts = care.load_facts(gate, name)
+        facts = care.load_facts(gate, name, values)
         if site and facts is None and not any(s["site"] == name for s in records["sites"]):
             raise gate.Failed(f"no site named {name} is on the server or was started on this computer")
         rows = []
@@ -190,7 +195,13 @@ def key_window():
     """The subprocess settings that make ssh-keygen and ssh ask in a window."""
     with tempfile.TemporaryDirectory(prefix="siteworthy-ask-") as folder:
         script = MAC_WINDOW
-        if sys.platform != "darwin":
+        touch = gate.read_private(gate.TOUCH_FILE)
+        if touch is not None and takes_passphrase():  # the passphrase is in 1Password (touch_id.py)
+            reference, account = (touch.decode("utf-8", errors="replace").split("\n") + [""])[:2]
+            script = "#!/bin/sh\nexec " + shlex.join([
+                sys.executable, "-I", "-B", str(Path(__file__).resolve().with_name("touch_id.py")), reference, account,
+                str(gate.home() / gate.APPROVAL_KEY)]) + ' "$1"\n'
+        elif sys.platform != "darwin":
             shown = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
             found = [os.path.realpath(p) for p in LINUX_WINDOWS if shown and os.access(p, os.X_OK)]
             program = next((p for p in found if os.path.basename(p) in ASKS_EACH_TIME), None)
@@ -203,6 +214,16 @@ def key_window():
         environment = dict(os.environ, SSH_ASKPASS=program, SSH_ASKPASS_REQUIRE="force")
         environment.setdefault("DISPLAY", ":0")  # an older ssh asks in a window only with this set
         yield {"env": environment, "start_new_session": True}  # no terminal to fall back to
+
+
+def takes_passphrase():
+    """False for a hardware key, which asks for its PIN: 1Password has no answer to that. Also when nobody can tell."""
+    try:
+        shown = subprocess.run([gate.KEYGEN, "-l", "-f", str(gate.home() / gate.APPROVAL_KEY)], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return shown.returncode == 0 and not shown.stdout.rstrip().endswith(b"-SK)")
 
 
 def key_asks():
@@ -339,9 +360,9 @@ class Server:
         blocked = allowed(records)
         if blocked:
             raise gate.Failed(blocked)
-        if change not in [c["name"] for c in records["gate"]["changes"]]:
+        if change not in [c["name"] for c in records["gate"]["changes"] if for_a_site(c)]:
             raise gate.Failed(f"the server's policy has no change named {change}; nothing was sent")
-        facts = care.load_facts(gate, site)
+        facts = care.load_facts(gate, site, values)
         step = care.offer(change, site, facts, records, values["host"])
         if isinstance(step, str):
             raise gate.Failed(f"`{change}` is not possible for {site} now. {step}")
@@ -359,10 +380,10 @@ class Server:
         self.job = {"call": ident, "change": change, "site": site, "form": None, "until": None, "answer": queue.Queue(),
                     "sent": False, "intro": [step.text, "", *(f"{label}: {gate.plain(str(fact[key]))}" for label, key in (
                         ("Touches", "touches"), ("Stops when", "stops"), ("Way back", "way_back")))]}
-        self.worker = threading.Thread(target=self.work, args=(self.job, care, facts, step), daemon=True)
+        self.worker = threading.Thread(target=self.work, args=(self.job, care, facts, step, values["host"]), daemon=True)
         self.worker.start()
 
-    def work(self, job, care, facts, step):
+    def work(self, job, care, facts, step, host):
         """Runs in its own thread: it only talks to the loop."""
         lines = []
 
@@ -373,7 +394,7 @@ class Server:
         try:
             with key_window() as child:
                 code = care.send(gate, facts, step, yes=yes, say=lines.append, child=child, strict=True,
-                                 drafter=self.app)
+                                 drafter=self.app, at=host)
         except gate.NotSent as problem:
             job["sent"], code = False, 3
             lines.append(str(problem))
@@ -448,7 +469,7 @@ def check(known, arguments):
 
 def connected():
     try:
-        return gate.read_private(gate.GATE_FILE) is not None
+        return bool(gate.places())
     except (gate.summary.Refused, OSError):
         return False
 

@@ -324,8 +324,13 @@ IMAGE_REFUSED = "host-service-image"
 BASE_FIELDS = {"observed_at", "reader_clock_status", "notice", "failures", "failures_omitted"}
 
 
+def sandboxed_check(v, f):
+    """The collector's own sandbox refused this check: nobody can clear it (register.tsx sandboxedCheck)."""
+    return v.get("service_image_sandboxed") is True and f == {"source": IMAGE_REFUSED, "class": "refused"}
+
+
 def service_image_refused(v):
-    return (v["reader_clock_status"] == "ok" and "evidence_scope" not in v and "message" not in v and not v.get("failures_omitted")
+    return (v.get("service_image_sandboxed") is not True and v["reader_clock_status"] == "ok" and "evidence_scope" not in v and "message" not in v and not v.get("failures_omitted")
             and v["failures"] == [{"source": IMAGE_REFUSED, "class": "refused"}])
 
 
@@ -584,6 +589,15 @@ def app_backups_need(c):
     return ("the results are old, or one could not be read", "attention") if b["stale"] else None
 
 
+# "0 passed" would read as every test failing when none is on record.
+def restore_tests_word(b):
+    tested = [a for a in b["listed"] if a.get("last_restore_test") is not None and a["state"] != "skipped"
+              and not a.get("left_out_of_restore_tests")]
+    if not (b["listed_omitted"] or tested or b["apps_with_passed_restore_test"]):
+        return "No results in this record"
+    return f"{num(b['apps_with_passed_restore_test'])} of {num(b['apps'])} apps passed"
+
+
 def care_card(everything):
     def make():
         c = everything.value("care_status")
@@ -591,7 +605,7 @@ def care_card(everything):
         if c["care_status"]["availability"] == "not_configured" and not everything.partial and app_backups_ok(b) and b["available"]:
             need = app_backups_need(c)
             return body(f"{num(b['apps_with_fresh_backup'])} of {num(b['apps'])}", "apps have a fresh backup", [
-                row("Restore tests", f"{num(b['apps_with_passed_restore_test'])} of {num(b['apps'])} passed"),
+                row("Restore tests", restore_tests_word(b)),
                 row("Care plan", "not declared yet")], need[1] if need else "neutral")
         if c["care_status"]["availability"] == "not_configured":
             return body("Not set up", "care plan not declared yet", empty=(
@@ -1144,10 +1158,14 @@ def needs_items(everything):
             add(READ_TITLE[name], counted(collected(read["value"]), "collection failure", "collection failures"), "failed")
         if read["value"]["reader_clock_status"] != "ok":
             add(READ_TITLE[name], f"reader clock {plain(read['value']['reader_clock_status'], 24)}")
-    parts = {}
+    parts, sandboxed = {}, False
     for name in READS:
         if everything[name]["state"] == "read" and not everything.independent(name):
-            for x in everything.value(name)["failures"]:
+            v = everything.value(name)
+            for x in v["failures"]:
+                if sandboxed_check(v, x):
+                    sandboxed = True
+                    continue
                 said = f"{plain(x['source'], 40)} {plain(x['class'], 24)}"
                 if failed_part(x) and said not in parts.setdefault(failed_part(x), []):
                     parts[failed_part(x)].append(said)
@@ -1207,6 +1225,8 @@ def needs_items(everything):
         log_item(o, native(o, get(o, "care_source")))
     for title, said in parts.items():
         add(title, f"Not known: {said[0]}" + (f" and {len(said) - 1} more" if len(said) > 1 else ""))
+    if sandboxed:
+        add("Service image check", "Not available on this server; nothing to do", "neutral")
     return items
 
 

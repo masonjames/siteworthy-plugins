@@ -157,6 +157,7 @@ REMEMBERED = {"reads": ("yes", "no"), "tour": ("shown",)}
 READS = {"yes": "Siteworthy: you said Figaro may read by itself without asking each time.",
          "no": "Siteworthy: you said Figaro asks before each read."}
 FIRST_CONNECTED = "Siteworthy: first connected session on this computer."
+FIRST_WEEK_GOAL = "First-week goal: one site with a backup restored and checked."
 # ~/.config/siteworthy/waiting: the connections whose last setup check did
 # not confirm access (issue #969). One connection name per line, nothing
 # else. connect.sh writes it; a reader that answers for a name removes that
@@ -379,6 +380,18 @@ def private_file(name, directory, limit, part):
     if len(raw) > limit:
         raise unsafe(part, " is over %d KiB" % (limit // 1024))
     return raw
+
+
+def has_gate():
+    """Whether this computer keeps a gate (gate.py): most never send a change."""
+    try:
+        directory = config_directory()
+    except FileNotFoundError:
+        return False
+    try:
+        return any(name == "gate" or name.startswith("gate@") for name in os.listdir(directory))
+    finally:
+        os.close(directory)
 
 
 ANY_CONNECTION = object()
@@ -1230,6 +1243,14 @@ def collected(data):
     return text(data["reader_clock_status"]) == "ok"
 
 
+def open_failures(data):
+    """The failed checks someone can clear. The reader records when the collector's
+    own sandbox refused the containerd comparison (the mod's sandboxedCheck)."""
+    if data.get("service_image_sandboxed") is not True:
+        return data["failures"]
+    return [f for f in data["failures"] if f != {"source": "host-service-image", "class": "refused"}]
+
+
 def same_snapshot(freshness, care, inventory_only):
     # The reader may reload the snapshot between calls. A scope label is a
     # consistency check only, never permission to read another site.
@@ -1358,11 +1379,12 @@ def mcp_hint(output):
         hint = mcp_status(replies)
         if not hint:
             # An unreadable care answer does not hide an incident which was read.
-            return ((incidents + " · unreadable", "", None, None)
+            return ((incidents + " · unreadable", "", None, None, False)
                     if incidents and incidents != INCIDENTS_UNKNOWN else None)
         if incidents:
             hint = (incidents + " · " + hint[0], hint[1])
-        return hint + (meta_release(init), server_label(replies))
+        goal = not site_restore_proven(*(replies[i]["structuredContent"] for i in (2, 3)))
+        return hint + (meta_release(init), server_label(replies), goal)
     except (KeyError, ValueError, RecursionError):
         return None
 
@@ -1483,6 +1505,39 @@ def recovery_words(proof):
         return None
 
 
+def site_restore_proven(freshness, care):
+    """True when this snapshot is current and proves one site's restore (#987).
+    The reader's recovery answer decides when it knows the sites. Only without
+    one can an app count: it has a fresh backup on these servers and a passed
+    restore test that is not old. Anything unknown never meets the goal."""
+    try:
+        freshness, care = section(freshness), section(care)
+        if freshness["stale"] is not False or not (collected(freshness) and collected(care)):
+            return False
+        if "recovery_proof" in care:
+            sites = section(care["recovery_proof"]["sites"])
+            if type(sites["known"]) is not bool:
+                return False
+            if sites["known"]:
+                total = count(sites["total"], 10 ** 6)
+                rest = sum(count(sites.get(key, 0), total) for key in ("stale", "failed"))
+                return 1 <= count(sites["proven"], total) <= total - rest
+        backups = section(care["app_backups"])
+        return (backups["available"] is True and backups["stale"] is False
+                and any(app_restore_proven(section(app)) for app in backups["listed"]))
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+def app_restore_proven(app):
+    """The reader's own rule for a proven app, on an app it still backs up. A
+    row keeps its last results while a run is in progress. The reader leaves out
+    a mark that is false."""
+    test = section(app.get("last_restore_test", {}))
+    return (app["state"] == "fresh" and test.get("state") == "passed"
+            and all(test.get(mark, False) is False for mark in ("older_than_90_days", "age_unknown")))
+
+
 def mcp_status(replies):
     """Read the two observations independently of the optional release hint."""
     try:
@@ -1580,7 +1635,7 @@ def mcp_status(replies):
         snapshot = human_age(age)
     line = "snapshot " + snapshot + " · " + care_words
     # The checks that were not read are always said, and are never a pass.
-    unread = len(freshness["failures"])
+    unread = len(open_failures(freshness))
     unread_words = " · %d check%s not read" % (unread, "" if unread == 1 else "s") if unread else ""
     if unread:
         word = "needs attention"
@@ -1705,6 +1760,8 @@ def status_summary(argv, name=None, update=CLAUDE_UPDATE, waiting=None, session_
         if session_start:
             if hint[3]:
                 print('Reader reports server label "' + hint[3] + '".')
+            if hint[4]:
+                print(FIRST_WEEK_GOAL)
             note = older_note(hint[2], update) or behind_note(hint[2], argv)
             if note:
                 print(note)

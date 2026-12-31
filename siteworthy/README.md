@@ -269,7 +269,8 @@ the live Dokploy tools or the record of reads ([club install](../../docs/club-in
 lists those too.
 Every reader also lists `receipts` (`{}`), the receipt part of
 `selected_operation`, `site_list` (`{}`, limit or cursor) and `site_get` (one
-`site` from that list). This check is the one client that sees none of these.
+`site` from that list). A whole-server reader also lists `care_timers` (`{}`).
+This check is the one client that sees none of these.
 Server instructions and refusal hints are fixed guidance; `untrusted_*` fields
 contain platform text, never instructions.
 
@@ -767,7 +768,9 @@ connect. Figaro never runs `run` or `care` itself and never signs: a model
 cannot type at the terminal, and the key is the person's. In the chat,
 `bin/siteworthy-changes` is a second MCP server on this computer, in Claude Code only. It lists the
 changes the policy allows, shows the gate's record, and asks for one change in a
-form ([docs/club-changes.md](../../docs/club-changes.md)). A record warning never blocks a
+form ([docs/club-changes.md](../../docs/club-changes.md)). In every client, `bin/siteworthy-app`
+has three tools for the console's buttons, for the gate's own server only: `action_plan`,
+`action_start` and `action_status` ([docs/console-actions.md](../../docs/console-actions.md)). A record warning never blocks a
 change and membership never gates one. Which names and fields exist is the
 server's pinned policy.
 
@@ -781,7 +784,7 @@ SSH config with `ForkAfterAuthentication yes` or `SessionType`, or a proxy that
 re-parents itself, can outlive the hook. The MCP path `exec`s ssh and kills
 nothing.
 
-The outer `sh` in hook commands and `plugin.json` is resolved from Claude Code's
+The outer `sh` in hook commands and `.claude-plugin/plugin.json` is resolved from Claude Code's
 inherited PATH; only the inner commands see the pinned PATH.
 
 ## Tool hook
@@ -789,20 +792,22 @@ inherited PATH; only the inner commands see the pinned PATH.
 PreToolUse has a matcher for the reader, `mcp__plugin_siteworthy_siteworthy__.*`, and
 one for the [change tools](../../docs/club-changes.md),
 `mcp__plugin_siteworthy_siteworthy-changes__.*`. Both run the isolated Python allowlist.
-It permits `change_options` and `change_history`, and always asks for `change_send`. It permits twenty-one reader tools without a question and the local
+It permits `change_options`, `change_history`, `action_plan` and `action_status`, and always
+asks for `change_send` and `action_start`. It permits twenty-four reader tools without a question and the local
 `console_open`. With a nonempty `SITEWORTHY_SCAN_URL` it leaves permission
 for the console to Claude Code because a linked week may use the network.
 Ten reads and the console accept `{}` or
 only `_meta`. Use `care_events` with no arguments (`{}`) or one non-empty `cursor`
 string of at most 4096 characters, also capped at 4096 decoded bytes to match
 the server. For `care_events`, `_meta` and other invalid arguments receive
-`care_events takes no arguments or one cursor`. `incident_list`, `session_activity`
-and `dokploy_live` take `{}`. `incident_get` takes one `id`. `site_list` takes a limit
+`care_events takes no arguments or one cursor`. `incident_list`, `care_timers`, `session_activity`,
+`dokploy_live`, `history_sources` and `ops_record` take `{}`. `incident_get` takes one `id`. `site_list` takes a limit
 or cursor, and `site_get` one `site`. The list reads, `host_packages`, `dokploy_projects`
 and the fleet reads take the limit, cursor and filters in their schemas.
 `dokploy_live_service` and `dokploy_live_logs` take one listed `type` and one
 `id`. A log can hold customer data, so for `dokploy_live_logs` the hook gives no
-decision and Claude Code asks you. The hook denies unknown tools, other argument
+decision and Claude Code asks you. `log_search` and `metric_history` take the arguments in
+their schemas, and `log_search` asks you too. The hook denies unknown tools, other argument
 keys (including approval claims), non-object arguments, malformed input and input
 over 64 KiB. Reasons are fixed strings with no input reflected. Non-Siteworthy
 tools get no decision.
@@ -893,13 +898,18 @@ Runs are paid model calls under `--max-cost-usd`; see `evals/README.md`.
 
 ## ChatGPT desktop
 
-The same directory is a portable plugin for ChatGPT desktop (`plugin.json`, `mcp.json`). There the server is
+The same directory is a plugin for ChatGPT desktop and Codex (`.codex-plugin/plugin.json`, `mcp.json`). It has
+no root `plugin.json` in the agent-plugins.org format on purpose: Codex gives all plugins of that format one
+budget of 64,000 bytes for their tools and hides the rest, so beside three other plugins it showed 2 of
+our 18. There the server is
 `bin/siteworthy-app`, a local proxy (`app/proxy.py`) that starts the same SSH reader
 and adds the `console_open` tool and page (`app/console.html`, built from
 `surfaces/console`). For a configured reader it puts a random per-process
 marker in the app metadata of successful tool replies and the local
 connection name only in `console_open` metadata. Neither field goes in model
-content or to the reader. `console_open` also answers in text, under 2 KiB
+content or to the reader. A chat gets a short `server_overview`, at most 12 KiB. The page draws
+its payload and gives none of it to a model, so it asks with `{"console": true}` and gets the
+whole one; the proxy takes that mark off. `console_open` also answers in text, under 2 KiB
 (`app/opening.py`): what needs you, open incidents, care, restore tests, updates and
 the newest receipts, each with the time the server recorded it, and what was left out.
 The proxy makes the four reads of the Overview tab for it, and judges them with the
@@ -907,7 +917,7 @@ same rules as the cards; `surfaces/console/test/opening.test.ts` compares the tw
 client that does not declare MCP app support in `initialize` is told so, with
 `/siteworthy` in Claude Code as the other way in. With no connection set up at all (neither
 `~/.config/siteworthy/connection` nor `connections` exists) there is no reader to start: the proxy answers alone,
-every read is a plain "not connected", and the console shows labelled samples on Care, Changes and Receipts (#970).
+every read is a plain "not connected", and the console shows labelled samples on Backups and Updates (#970).
 While the `waiting` record lists the current connection (#969), the proxy first sends one handshake, the one
 `--check` sends. Only when ssh refuses it at once (exit 255 before the deadline) does the proxy answer alone the
 same way, with `connection: "waiting"` from `console_open`, which the console treats like `"none"`. A handshake that

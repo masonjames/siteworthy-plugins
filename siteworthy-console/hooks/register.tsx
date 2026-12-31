@@ -92,7 +92,7 @@ export const builtTab = (value: unknown): ConsoleTab => TABS.some(t => t.built &
 // A claim about someone else's payload: each read runs the drawing on what arrived before the
 // value is kept, so a payload that cannot be drawn is an error here, not a crash while drawing.
 export type Failure = { source: string; class: string }
-export type Envelope = { care_source?: CareSource | null; care_status?: CareState; care_expectations?: CareSummary | null; observed_at: string; failures: Failure[]; failures_omitted?: number; reader_clock_status: string; message?: string }
+export type Envelope = { care_source?: CareSource | null; care_status?: CareState; care_expectations?: CareSummary | null; observed_at: string; failures: Failure[]; failures_omitted?: number; service_image_sandboxed?: boolean; reader_clock_status: string; message?: string }
 export type Freshness = Envelope & { age_seconds: number; stale: boolean }
 export type Overview = Envelope & {
   boundary?: unknown
@@ -485,15 +485,20 @@ export function failedPart(f: Failure): Part | undefined {
 // The failures that leave an answer incomplete: those of the parts it uses, and any whose part is not known.
 export const collectionFailures = (e: Envelope, uses: readonly Part[] = []) => e.failures.filter(f => { const part = failedPart(f); return !part || uses.includes(part) })
 export const collectionCount = (e: Envelope, uses: readonly Part[] = []) => collectionFailures(e, uses).length + (e.failures_omitted ?? 0)
+// The collector's own sandbox refused this check, and the reader recorded that with the snapshot:
+// it is not available on that server, and nobody can clear it. Every other refusal needs a look.
+export const sandboxedCheck = (e: Envelope, f: Failure) => e.service_image_sandboxed === true
+  && f.source === 'host-service-image' && f.class === 'refused' && Object.keys(f).length === 2
+export const openFailures = (e: Envelope) => e.failures.filter(f => !sandboxedCheck(e, f))
 function collectionSummary(e: Envelope): string {
-  const count = e.failures.length + (e.failures_omitted ?? 0)
+  const count = openFailures(e).length + (e.failures_omitted ?? 0)
   if (!count) return ''
   return collectionCount(e) ? `${count} collection failure${count === 1 ? '' : 's'}` : `${count} check${count === 1 ? '' : 's'} not read`
 }
 function failureRows(e: Envelope, cols: number, context = ''): Row[] {
   const rows: Row[] = []
   const shown = e.failures.slice(0, 6)
-  for (const f of shown) rows.push([{ t: ' ' }, mark(failedPart(f) ? 'attention' : 'failed'), { t: `${context}collection ${plain(f.source, 24)} ${plain(f.class, 24)}`, dim: true }])
+  for (const f of shown) rows.push(sandboxedCheck(e, f) ? [{ t: `   ${context}service image check: not available on this server`, dim: true }] : [{ t: ' ' }, mark(failedPart(f) ? 'attention' : 'failed'), { t: `${context}collection ${plain(f.source, 24)} ${plain(f.class, 24)}`, dim: true }])
   const more = e.failures.length + (e.failures_omitted ?? 0) - shown.length
   if (more > 0) rows.push([{ t: `   ${context}… ${more} more collection failure${more === 1 ? '' : 's'}`, dim: true }])
   return fit(rows, cols)
@@ -506,7 +511,7 @@ export function freshnessWord(f: Freshness | undefined, error: string): Word {
   if (error || !f) return 'unverifiable'
   if (collectionCount(f)) return 'failed'
   if (f.reader_clock_status !== 'ok') return 'uncertain'
-  return f.stale ? 'stale' : f.failures.length ? 'attention' : 'ok'
+  return f.stale ? 'stale' : openFailures(f).length ? 'attention' : 'ok'
 }
 export const OPEN_HINT = ' · /siteworthy opens the console'
 const REFUSAL_NEXT = 'Ask the host operator to check for a reason recorded locally at that time. Keep the collector’s protections on.'
@@ -530,7 +535,7 @@ export function overviewWord(f: Freshness | undefined, o: Overview | undefined, 
   const w = freshnessWord(f, error)
   if (w === 'ok' && !o) return 'unverifiable'
   if (w === 'ok' && o && o.reader_clock_status !== 'ok') return 'uncertain'
-  return w === 'ok' && (f?.failures.length || o?.failures.length) ? 'attention' : w
+  return w === 'ok' && ((f && openFailures(f).length) || (o && openFailures(o).length)) ? 'attention' : w
 }
 // A retained read never qualifies, even when the failure and timestamp still match.
 function pairedOverview(f: Freshness | undefined, o: Overview | undefined, current: boolean) {
@@ -567,7 +572,7 @@ export function overviewRows(f: Freshness | undefined, o: Overview | undefined, 
     if (f.message) rows.push(...wrapped([plain(f.message, 200)], cols))
   }
   // The overview read is a second envelope: its own clock status and failures are drawn too.
-  if (!partial && o && (o.reader_clock_status !== 'ok' || collectionSummary(o))) rows.push(...clockRows(o, cols, 'server overview: '), ...failureRows(o, cols, 'server overview: '))
+  if (!partial && o && (o.reader_clock_status !== 'ok' || o.failures.length || collectionSummary(o))) rows.push(...clockRows(o, cols, 'server overview: '), ...failureRows(o, cols, 'server overview: '))
   rows.push(BLANK, heading('HOST', 'as the snapshot recorded it · platform text', cols))
   if (!o) {
     rows.push([{ t: ' ' }, mark('unverifiable'), { t: 'server overview was not read', dim: true }])
@@ -1240,6 +1245,14 @@ export function payload(result: McpToolResult): unknown {
   return undefined
 }
 
+// The short overview of a large server does not fit a chat. The pane draws the payload itself, so it asks
+// the local proxy for the whole one, and keeps the first reply when that gives nothing better.
+export async function wholeOverview(result: McpToolResult, ask: () => Promise<McpToolResult>): Promise<McpToolResult> {
+  if (!result.isError || !sizeLimitReason(payload(result))) return result
+  const whole = await ask().catch(() => undefined)
+  return whole && !whole.isError && isEnvelope(payload(whole)) ? whole : result
+}
+
 // Plugin MCP servers connect in the background after a session starts, so a call made right away
 // can find no tool yet: retry that case with backoff. A refusal will not fix itself.
 const RETRY_DELAYS_MS = [0, 500, 1000, 2000, 4000]
@@ -1354,7 +1367,8 @@ function readTool<T extends Envelope>($: EngineInterface, tool: ReadTool, draw: 
       state.calledAt[tool] = now
       if (tool !== 'inventory_freshness') state.careReadAt[tool] = now
       try {
-        const result = await $.mcp.call(SERVER, tool, {})
+        const first = await $.mcp.call(SERVER, tool, {})
+        const result = tool === 'server_overview' ? await wholeOverview(first, () => $.mcp.call(SERVER, tool, { console: true })) : first
         // The engine kept the result from this client as too large (no payload, only its sentence):
         // the call reached the server, and will again every time, so this connection stops calling it.
         if (mayStop(tool) && payload(result) === undefined && result.content.some(block => block.type === 'text' && 'text' in block && tooLargeResult(String(block.text)))) {

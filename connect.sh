@@ -100,10 +100,15 @@ if [ "${1-}" = --client ]; then
         - receipts
         - site_list
         - site_get
+        - care_timers
         - session_activity
         - dokploy_live
         - dokploy_live_service
-        - dokploy_live_logs\n' "$launcher"
+        - dokploy_live_logs
+        - history_sources
+        - log_search
+        - metric_history
+        - ops_record\n' "$launcher"
             ;;
         dsh)
             printf '%s\n' "- insert:

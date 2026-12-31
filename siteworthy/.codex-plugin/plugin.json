@@ -1,0 +1,20 @@
+{
+  "name": "siteworthy",
+  "version": "0.33.0",
+  "description": "Ask Figaro to check a public website for free. See security, speed, accessibility and SEO findings. Invited teams can also read saved hosting inventory and review backup and restore evidence.",
+  "author": { "name": "Mason James" },
+  "skills": "./skills/",
+  "mcpServers": "./mcp.json",
+  "interface": {
+    "displayName": "Siteworthy",
+    "shortDescription": "WordPress care from your AI",
+    "longDescription": "In the beta, you can ask Figaro, your Siteworthy assistant, what is installed on your WordPress hosting server and when it was last checked. Your agency invites you to a read-only connection. Claude Code and Codex have used it to read an agency server's saved inventory.\n\nWhen your server records site care, you can see when backups last ran, whether a restore check is fresh, and which updates are waiting. Figaro reads those records. You decide what to do next.\n\nAsk for a free check of a public website without signing up. Figaro names the hostname and scan service first. The report separates findings from checks that could not finish.",
+    "developerName": "Mason James",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Read"],
+    "defaultPrompt": ["Open the Siteworthy console."],
+    "composerIcon": "./assets/icon.svg",
+    "logo": "./assets/icon.svg",
+    "logoDark": "./assets/icon-dark.svg"
+  }
+}

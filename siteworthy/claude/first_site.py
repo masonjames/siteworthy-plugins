@@ -110,7 +110,7 @@ def facts_name(site):
     return f"care-{site}.json"
 
 
-def load_facts(gate, site):
+def load_facts(gate, site, values):
     raw = gate.read_private(facts_name(site), 1 << 17)
     if raw is None:
         return None
@@ -120,7 +120,7 @@ def load_facts(gate, site):
         facts = None
     if not isinstance(facts, dict) or facts.get("version") != FACTS_VERSION or facts.get("site") != site:
         raise gate.Failed(f"~/.config/siteworthy/{facts_name(site)} is not one this plugin wrote")
-    if facts["server"] != gate.server_id():
+    if facts["server"] != gate.server_id(values):
         raise gate.Failed(f"{site} was started for another server than the one this computer is set up for")
     return facts
 
@@ -129,11 +129,11 @@ def save_facts(gate, facts):
     gate.write_private(facts_name(facts["site"]), json.dumps(facts, indent=1).encode())
 
 
-def new_facts(gate, options):
+def new_facts(gate, options, values):
     if not options.export or not options.url:
         raise gate.Failed(f"to start with {options.site}, give --export <private directory> and --url https://<host>")
     print("Reading the export. A large one takes a few minutes.", flush=True)
-    facts = {"version": FACTS_VERSION, "site": options.site, "server": gate.server_id(),
+    facts = {"version": FACTS_VERSION, "site": options.site, "server": gate.server_id(values),
              "export": os.path.abspath(options.export), "source_php": "not recorded", "carry": [], "www": False,
              "backup_at": BACKUP_AT, "keep_selection": None}
     facts.update(read_export(gate, options.export))
@@ -450,7 +450,7 @@ ELSEWHERE = "The site's choices are not on this computer. Go on from the compute
 
 
 def send(gate, facts, step, **how):
-    """Send one step through gate.run, which asks the person first."""
+    """Send one step through gate.run, which asks the person first. at names the server whose records gave this step."""
     if step.name == "keep":
         facts["keep_selection"] = step.fields["selection"]
         save_facts(gate, facts)
@@ -498,7 +498,7 @@ def main(gate, argv):
     if not SITE.fullmatch(options.site):
         raise gate.Failed("the site name is 3 to 40 lowercase letters, digits and hyphens, and starts with a letter")
     values = gate.gate_values()
-    facts = load_facts(gate, options.site)
+    facts = load_facts(gate, options.site, values)
     if options.status:
         if facts is None:
             raise gate.Failed(f"{options.site} was not started on this computer")
@@ -511,7 +511,7 @@ def main(gate, argv):
         if kept is not None or site_of(records, options.site)["export"]:
             raise gate.Failed(f"the server already has a site named {options.site}, and it was not started on this "
                               "computer. Go on from the computer that started it, or use another name")
-        facts = new_facts(gate, options)
+        facts = new_facts(gate, options, values)
     choose(gate, facts, options, kept)
     save_facts(gate, facts)
     print(f"{facts['site']}: from {facts['source_url']} to {facts['url']}, tables {facts['table_prefix']}*, export "
@@ -525,7 +525,7 @@ def main(gate, argv):
         if step.name == previous:
             print("The server does not show that step as done yet, so this command stops. Run it again to see what is next.")
             return 3
-        code = send(gate, facts, step)
+        code = send(gate, facts, step, at=values["host"])
         if code != 0:
             return code
         previous = step.name

@@ -1,6 +1,7 @@
 """Changes on a Club server, through its operator gate, after the person's yes.
 
   siteworthy-gate setup gate <address> <port> ssh-ed25519 <host key> <account>
+  siteworthy-gate --server <address> ...   use that server's gate, on a computer with more than one
   siteworthy-gate chain          check the gate's audit chain against the head kept here
   siteworthy-gate run <name>     ask for a yes, send one named command, show the receipt
   siteworthy-gate care <site>    put a site in care, one approved step at a time (first_site.py)
@@ -26,7 +27,7 @@ import secrets
 import stat
 import subprocess
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -41,8 +42,9 @@ _spec.loader.exec_module(summary)
 
 SSH = "ssh"
 TTY = "/dev/tty"
-GATE_FILE = "gate"
+GATE_FILE = "gate"  # the first gate's files; those of another server's gate end in @<address>
 HEAD_FILE = "gate-head"
+TOUCH_FILE = "approval-touch-id"
 KNOWN_HOSTS = "known_hosts-club-gate"
 HOST_ALIAS = "siteworthy-club-gate"
 APPROVAL_KEY = ".ssh/siteworthy_club_approval"
@@ -180,11 +182,76 @@ def write_private(name, data):
         os.close(directory)
 
 
-def gate_values():
-    raw = read_private(GATE_FILE)
-    if raw is None:
+def places():
+    """The end of each kept gate's file names: "" for the first one, then @<address>."""
+    try:
+        directory = summary.config_directory()
+    except FileNotFoundError:
+        return []
+    try:
+        names = os.listdir(directory)
+    finally:
+        os.close(directory)
+    ends = [name[len(GATE_FILE):] for name in names if name == GATE_FILE or name.startswith(GATE_FILE + "@")]
+    return sorted(at for at in ends if not at or address(at[1:]))
+
+
+def gates():
+    """(every gate that this computer keeps, what is wrong with each file that can't be used). One bad
+    file stops only its own server."""
+    found, wrong = [], []
+    for at in places():
+        try:
+            found.append(read_gate(at))
+        except (Failed, summary.Refused) as problem:
+            wrong.append(problem)
+    if len({g["host"] for g in found}) != len(found):
+        raise Failed("two gate files on this computer name the same server; run setup again")
+    return found, wrong
+
+
+def reaches(argv):
+    """The address that this connection's ssh goes to, read from its own settings. Contacts nobody."""
+    try:
+        end = argv.index("--") + 2
+        out = subprocess.run([argv[0], "-G", *argv[1:end]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=5)
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return None
+    for line in out.stdout.decode("utf-8", errors="replace").splitlines():
+        key, _, value = line.partition(" ")
+        if key == "hostname":
+            return value.strip()
+    return None
+
+
+def gate_values(host=None):
+    """The gate of the server at this address. Without one: the only gate, or with more than one the
+    gate of the server that this computer is connected to. It never guesses between two servers."""
+    found, wrong = gates()
+    if not found and not wrong:
         raise Failed("no gate on this computer yet. Verify the installer's gate line locally. "
                      "Use it with siteworthy-gate setup on this computer. Do not paste it in chat.")
+    if host is None and len(found) == 1 and not wrong:
+        return found[0]
+    if host is None:
+        try:
+            host = reaches(summary.ssh_argv(summary.connection()))
+        except (OSError, summary.Refused, ValueError):
+            host = None
+    for values in found:
+        if values["host"] == host:
+            return values
+    if wrong:
+        raise wrong[0]
+    raise Failed("this computer has no gate for this server. It has one for " + ", ".join(g["host"] for g in found)
+                 + ". Connect to that server, or name it: siteworthy-gate --server <address> <command>")
+
+
+def read_gate(at):
+    raw = read_private(GATE_FILE + at)
+    if raw is None:
+        raise Failed("the gate file is not one this plugin wrote; run setup again")
     values = {}
     for line in raw.decode("ascii", errors="replace").splitlines():
         key, separator, value = line.partition("=")
@@ -194,6 +261,9 @@ def gate_values():
     if set(values) != {"host", "port", "user"} or not address(values["host"]) or not port(values["port"]) \
             or not ACCOUNT.fullmatch(values["user"]):
         raise Failed("the gate file is not one this plugin wrote; run setup again")
+    if at not in ("", "@" + values["host"]):
+        raise Failed("the gate file is not one this plugin wrote; run setup again")
+    values["at"] = at
     return values
 
 
@@ -208,8 +278,8 @@ def port(value):
     return value.isdigit() and 1 <= int(value) <= 65535 and str(int(value)) == value
 
 
-def kept_head():
-    raw = read_private(HEAD_FILE, 4096)
+def kept_head(values):
+    raw = read_private(HEAD_FILE + values["at"], 4096)
     if raw is None:
         return None
     words = raw.decode("ascii", errors="replace").split()
@@ -227,7 +297,7 @@ def ssh_argv(values, key, name, batch, stdin=False):
             # Only the key signs in. A server that could ask for a password would write that prompt itself.
             "-o", "PreferredAuthentications=publickey", "-o", "PasswordAuthentication=no",
             "-o", "KbdInteractiveAuthentication=no", "-o", f"BatchMode={'yes' if batch else 'no'}",
-            "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={config / KNOWN_HOSTS}",
+            "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={config / (KNOWN_HOSTS + values['at'])}",
             "-o", "GlobalKnownHostsFile=/dev/null", "-o", f"HostKeyAlias={HOST_ALIAS}", "-o", "UpdateHostKeys=no",
             "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
             "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ClearAllForwardings=yes",
@@ -280,11 +350,11 @@ def export(values):
 def custody(values):
     """Export, compare with the kept head and keep the new one. (data, records, warning or None)."""
     data, records = export(values)
-    kept = kept_head()
+    kept = kept_head(values)
     if kept is not None and not extends(data, kept):
         return data, records, WARNING.format(seq=kept[0], sha=kept[1][:12])
     seq, sha = head_of(data)
-    write_private(HEAD_FILE, f"{seq} {sha}\n".encode())
+    write_private(HEAD_FILE + values["at"], f"{seq} {sha}\n".encode())
     return data, records, None
 
 
@@ -302,18 +372,36 @@ def setup(words):
     if len(words[4]) != 68 or blob[:19] != b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" or len(blob) != 51:
         raise Failed("the gate line's host key is not one ssh-ed25519 key")
     known = f"{HOST_ALIAS} ssh-ed25519 {words[4]}\n".encode()
-    current = read_private(KNOWN_HOSTS)
-    if current is not None and current != known:
-        raise Failed("this computer already trusts another host key for the gate; check with the server "
-                     "before you replace ~/.config/siteworthy/" + KNOWN_HOSTS)
-    write_private(KNOWN_HOSTS, known)
-    write_private(GATE_FILE, f"host={words[1]}\nport={words[2]}\nuser={words[5]}\n".encode())
+    # The same key is the same server, also at a new address. Another key at a new address is another server.
+    kept = places()
+    hosts = {at: at[1:] for at in kept if at}
+    same = []
+    for at in kept:
+        with suppress(Failed, summary.Refused):  # setup is how a bad file is repaired
+            hosts[at] = read_gate(at)["host"]
+        with suppress(summary.Refused):
+            same += [at] if read_private(KNOWN_HOSTS + at) == known else []
+    at = same[0] if same else None
+    if at is None:
+        if "" in kept and "" not in hosts and read_private(KNOWN_HOSTS) is not None:
+            # Its address can't be read, so this could be the same server with another key.
+            raise Failed("~/.config/siteworthy/" + GATE_FILE + " can't be used. Run setup with that server's own gate line first")
+        at = next((a for a, host in hosts.items() if host == words[1]), "@" + words[1] if hosts else "")
+        if read_private(KNOWN_HOSTS + at) not in (None, known):
+            raise Failed("this computer already trusts another host key for the gate; check with the server "
+                         "before you replace ~/.config/siteworthy/" + KNOWN_HOSTS + at)
+    elif at not in ("", "@" + words[1]) or words[1] in [host for a, host in hosts.items() if a != at]:
+        raise Failed("this computer keeps this server's gate at another address, or another gate at this address. Check "
+                     "with the server. Then remove the files in ~/.config/siteworthy that end in " + (at or "@" + words[1])
+                     + " and run setup again")
+    write_private(KNOWN_HOSTS + at, known)
+    write_private(GATE_FILE + at, f"host={words[1]}\nport={words[2]}\nuser={words[5]}\n".encode())
     print(f"gate saved: {words[1]} port {words[2]}. Run `siteworthy-gate chain` to keep its record's head here.")
     return 0
 
 
-def chain():
-    values = gate_values()
+def chain(host=None):
+    values = gate_values(host)
     _, records, warning = custody(values)
     if warning:
         print(warning)
@@ -441,9 +529,9 @@ def canonical(value):
     return text.encode("utf-8")
 
 
-def server_id():
+def server_id(values=None):
     """The gate host key's SHA256 fingerprint: the server a request names."""
-    raw = read_private(KNOWN_HOSTS)
+    raw = read_private(KNOWN_HOSTS + (values or gate_values())["at"])
     words = raw.decode("ascii", errors="replace").split() if raw else []
     if len(words) != 3 or words[0] != HOST_ALIAS or words[1] != "ssh-ed25519":
         raise Failed("no gate host key on this computer; run setup again with the install's gate line")
@@ -561,18 +649,20 @@ def never_accepted(stderr, values, name, before, after):
         r["name"] == name for r in records[len(before):])
 
 
-def run(name, request=None, upload=None, prepared=None, *, yes=None, say=None, child={}, strict=False, drafter=None):
+def run(name, request=None, upload=None, prepared=None, *, yes=None, say=None, child={}, strict=False, drafter=None,
+        at=None):
     """Ask, sign, send and show the receipt. prepared is (fields, {field: what its document is}).
     drafter is the app_label of the app that asked, or {} when it gave none.
 
     The person's own terminal asks, shows and takes the key's PIN, unless the chat's
     form does (changes.py): yes, say and child (for ssh-keygen and ssh) then stand in for it.
-    With strict, a gate record that does not check ends it before the yes."""
+    With strict, a gate record that does not check ends it before the yes. at is the address of the
+    server whose gate it goes to (gate_values)."""
     yes = yes or ask
     say = say or (lambda text: print(text, flush=True))
     if not NAME.fullmatch(name):
         raise Failed("a named command is lowercase letters, digits and hyphens")
-    values = gate_values()
+    values = gate_values(at)
     host = values["host"]
     fields = None
     if name == "export-upload" and upload is None:
@@ -580,13 +670,13 @@ def run(name, request=None, upload=None, prepared=None, *, yes=None, say=None, c
     if upload is not None:
         fields, sources = upload
         documents = {}
-        server = server_id()
+        server = server_id(values)
     elif prepared is not None:
         fields, documents = prepared
-        server = server_id()
+        server = server_id(values)
     elif request is not None:
         fields, documents, drafter = request_fields(request)
-        server = server_id()
+        server = server_id(values)
     before, note = checked(values)
     if note:
         say(note)
@@ -652,31 +742,71 @@ def run(name, request=None, upload=None, prepared=None, *, yes=None, say=None, c
     return 0 if answer[1] == 0 else 3
 
 
-def first_site():
-    """The guided steps (first_site.py), loaded only when asked for."""
-    spec = importlib.util.spec_from_file_location("siteworthy_first_site", Path(__file__).with_name("first_site.py"))
+def sibling(name):
+    spec = importlib.util.spec_from_file_location("siteworthy_" + name, Path(__file__).with_name(name + ".py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
+def touch_id(words):
+    """Keep where 1Password has the approval key's passphrase. Never the passphrase itself."""
+    if words == ["off"]:
+        directory = summary.config_directory()
+        try:
+            with suppress(FileNotFoundError):
+                os.unlink(TOUCH_FILE, dir_fd=directory)
+        finally:
+            os.close(directory)
+        print("removed. From now on a window asks for your key's passphrase.")
+        return 0
+    touch = sibling("touch_id")
+    if not 1 <= len(words) <= 2 or not touch.REFERENCE.fullmatch(words[0]) or words[1:] and not touch.ACCOUNT.fullmatch(words[1]):
+        raise Failed("give the passphrase's secret reference from 1Password, op://<vault>/<item>/<field>, and the account "
+                     "when you have more than one")
+    if touch.program() is None:
+        raise Failed("1Password's command-line tool is not on this computer. Install it, and turn on its integration in "
+                     "1Password under Settings > Developer")
+    write_private(TOUCH_FILE, "\n".join(words).encode() + b"\n")
+    print("saved. From now on 1Password asks for your Touch ID when you approve a change from a window.")
+    return 0
+
+
+def first_site():
+    """The guided steps (first_site.py), loaded only when asked for."""
+    return sibling("first_site")
+
+
 def main(argv):
     try:
+        host = None
+        if argv[:1] == ["--server"] and len(argv) > 2:
+            host, argv = argv[1], argv[2:]
+            if argv[0] not in ("run", "chain", "export-upload"):
+                raise Failed("--server goes with run, chain and export-upload")
         if argv[:1] == ["setup"]:
             return setup(argv[1:])
         if len(argv) == 3 and argv[0] == "export-upload":
-            return export_upload(argv[1], argv[2])
+            return export_upload(argv[1], argv[2], at=host)
         if argv[:1] == ["care"]:
             return first_site().main(SimpleNamespace(**globals()), argv[1:])
         if argv == ["chain"]:
-            return chain()
+            return chain(host)
+        if len(argv) == 2 and argv[0] == "approve":
+            actions = sibling("actions")
+            try:
+                return actions.approve(argv[1])
+            except (actions.gate.Failed, actions.gate.Broken, actions.gate.summary.Refused) as problem:
+                raise Failed(actions.changes.explain(problem)) from None
+        if argv[:1] == ["touch-id"]:
+            return touch_id(argv[1:])
         if len(argv) == 4 and argv[0] == "run" and argv[2] == "--request":
-            return run(argv[1], argv[3])
+            return run(argv[1], argv[3], at=host)
         if len(argv) == 2 and argv[0] == "run":
-            return run(argv[1])
-        print("usage: siteworthy-gate setup gate <address> <port> ssh-ed25519 <key> <account> | chain | "
-              "run <name> [--request <file>] | export-upload <site> <private export directory> | "
-              "care <site> [--help]", file=sys.stderr)
+            return run(argv[1], at=host)
+        print("usage: siteworthy-gate setup gate <address> <port> ssh-ed25519 <key> <account> | "
+              "[--server <address>] chain | [--server <address>] run <name> [--request <file>] | export-upload <site> <private export directory> | "
+              "care <site> [--help] | approve <plan> | touch-id <op://vault/item/field> [account] | touch-id off", file=sys.stderr)
         return 2
     except Failed as failure:
         print("siteworthy-gate: " + str(failure), file=sys.stderr)
