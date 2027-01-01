@@ -284,14 +284,18 @@ function compare(report, value, now) {
   const earlier = stamp(new Date(prev.time * 1000).toISOString().replace(".000Z", "Z"));
   const later = stamp(report.observed_at);
   const answer = (note, rows = []) => ({ earlier, later, note, rows });
+  if (next.time < prev.time)
+    return answer("This result predates your saved check. No change verified.");
+  if (next.time === prev.time) {
+    const same = Object.keys(prev.findings).length === Object.keys(next.findings).length && Object.entries(prev.findings).every(([id, mark]) => next.findings[id] === mark);
+    if (!same || report.scan.state === "failed")
+      return answer("The reports have the same time but different findings. No change verified.");
+    return answer("Still showing the " + earlier + " check. Reports can be reused for ten minutes. Wait until then before asking again.");
+  }
   if (report.scan.state === "failed") {
     const earlierIssues = Object.entries(prev.findings).filter(([, mark]) => attention(mark));
     return answer("The new attempt failed. Keep the earlier check for reference.", earlierIssues.map(([id, mark]) => ({ name: rule(id)?.title ?? id, before: status(mark), after: "not checked", label: "Not known" })));
   }
-  if (next.time < prev.time)
-    return answer("This result predates your saved check. No change verified.");
-  if (next.time === prev.time)
-    return answer("Still showing the " + earlier + " check. Reports can be reused for ten minutes. Wait until then before asking again.");
   const age = Number.isSafeInteger(receivedAt) && receivedAt <= now ? receivedAt - next.time * 1000 : -1;
   const confirmed = new Set(report.groups.flatMap((g) => g.findings.filter((f) => age >= 0 && age <= 60000 && ids.includes(f.id) && compatible(f, scope)).map((f) => f.id)));
   const rows = [];
@@ -307,7 +311,7 @@ function compare(report, value, now) {
 function comparisonText(c) {
   return [
     "Previous check: " + c.earlier,
-    "Latest result: " + c.later,
+    "This report: " + c.later,
     c.note,
     ...c.rows.map((r) => r.name + ": " + r.before + " → " + r.after + " (" + r.label + ")")
   ].join(`
@@ -367,9 +371,15 @@ async function readReport(response) {
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(pieces, size)));
 }
 var INTERNAL_SUFFIXES = ["localhost", "local", "internal", "home.arpa", "onion", "lan", "intranet", "corp"];
-async function scan(endpoint, input, request = fetch) {
+function publicSiteName(input) {
   const site = siteName(input);
   if (!site || INTERNAL_SUFFIXES.some((suffix) => site === suffix || site.endsWith("." + suffix)))
+    return;
+  return site;
+}
+async function scan(endpoint, input, request = fetch) {
+  const site = publicSiteName(input);
+  if (!site)
     throw Error(BAD_SITE);
   try {
     const response = await request(endpoint, {
@@ -450,15 +460,18 @@ var forgetTool = {
 };
 
 // src/scan/agency.ts
-var AGENCY_INSTRUCTIONS = "For an agency owner, ask for their client addresses or use addresses from an invite request they provided. Show every address with agency_overview before scanning. Ask scan_site for each authorized check in turn, and show agency_overview again to update the rows. On a rate limit or busy service stop. The initial caller allowance is five, then one per six minutes. A waiting row has no completed check or background job. Do not claim an agency sign-in or move-in progress without verified evidence. For self-hosted agencies continue the member-owned server setup for each server. At the end, offer to invite the team. The operator supplies the kit and invite file. A teammate runs sh ~/siteworthy/connect.sh <invite> and sends the two public lines privately only if setup printed them and the operator still needs them for site-scoped access.";
-var statuses = { complete: "Checked", partial: "Partly checked", failed: "Check could not finish" };
+var AGENCY_INSTRUCTIONS = "For an agency owner, ask for their client addresses or use addresses from an invite request they provided. Show every address with agency_overview before scanning. Ask scan_site for each authorized check in turn, and show agency_overview again to update the rows. On a rate limit or busy service stop. The initial caller allowance is five, then one per six minutes. A waiting row has no completed check or background job. Do not claim an agency sign-in or move-in progress without verified evidence. For self-hosted agencies continue the member-owned server setup for each server. " + "Even a single-site invite exposes host-wide inventory. Have the operator compare current workloads with a fresh inventory. " + "Keep mixed or unverified servers owner-only. At the end, offer to invite the team only after the operator confirms this server is dedicated to this agency. " + "The operator supplies the verified member kit and invite file. A teammate runs sh ~/siteworthy/connect.sh <invite> " + "and sends the two public lines privately only if setup printed them and the operator still needs them.";
+var statuses = { complete: "Checked", partial: "Partly checked" };
 var verdictWords = { "○": "Holding", "◐": "Needs you", "●": "Failing", "◌": "Not known" };
 var waiting = "Waiting for a check";
+var clockLag = 5 * 60000;
 
 class AgencySession {
   reports = new Map;
-  remember(report) {
-    if (report.scan.reason === "scan-limit-reached" || report.scan.reason === "service-busy")
+  remember(report, now) {
+    const previous = this.reports.get(report.site);
+    const observed = Date.parse(report.observed_at);
+    if (report.scan.state === "failed" || observed > now + clockLag || previous && observed <= Date.parse(previous.observed))
       return;
     this.reports.delete(report.site);
     this.reports.set(report.site, { mark: report.verdict.mark, status: statuses[report.scan.state] + " · " + verdictWords[report.verdict.mark], observed: report.observed_at });
@@ -473,7 +486,7 @@ class AgencySession {
       throw Error("Give the agency plan and one to 100 public site addresses.");
     const sites = new Set;
     for (const address of input.sites) {
-      const site = siteName(address);
+      const site = publicSiteName(address);
       if (!site)
         throw Error("One of the addresses is not a public site name. Check the list and try again.");
       sites.add(site);
@@ -832,9 +845,8 @@ async function handle(method, params) {
       }
       try {
         const { report, scope } = await scan(endpoint, params.arguments.site);
-        if (report.scan.state !== "failed")
-          agency.remember(report);
         const now = Date.now();
+        agency.remember(report, now);
         let previous;
         let sites;
         try {

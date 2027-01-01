@@ -230,7 +230,16 @@ def incidents():
         print(f"  {clean(row.get('id'), 40)}  {words(row.get('severity'))}  {clean(row.get('title'))}")
         print(f"      evidence {words(row.get('evidence'))}, last observed {clean(row.get('last_observed_at'), 40)}")
     if gaps:
-        print(f"{gaps} check{'' if gaps == 1 else 's'} gave no evidence, so there can be more.")
+        unread = len(launcher.open_failures(data)) if type(data.get("failures")) is list else 0
+        if unread and unread < gaps:
+            other = gaps - unread
+            print(f"{gaps} diagnosis coverage gap{'' if gaps == 1 else 's'} "
+                  f"({unread} snapshot check{'' if unread == 1 else 's'} not read, "
+                  f"plus {other} check{'' if other == 1 else 's'} not set up or stale), so there can be more.")
+        elif unread:
+            print(f"{gaps} snapshot check{'' if gaps == 1 else 's'} not read, so there can be more.")
+        else:
+            print(f"{gaps} diagnosis check{'' if gaps == 1 else 's'} not set up or gave no evidence, so there can be more.")
     if listed:
         print(f"Open one: {LAUNCHER} --call incident_get --arg id=<id>")
     return 0
@@ -250,6 +259,18 @@ PUBLICATION = {"not-published": "not published yet", "published-http": "publishe
                "published-https": "published with HTTPS", "withdrawn": "taken off its public name"}
 
 
+def configured_app_label(site):
+    """Short plain-text description of one site found in web server config."""
+    if site.get("access") == "not-readable":
+        return "found, not readable by this account"
+    if site.get("kind") == "wordpress":
+        return "WordPress"
+    if site.get("framework") == "laravel":
+        version = clean(site.get("framework_version"), 40) if site.get("framework_version") else ""
+        return f"Laravel {version}".strip()
+    return clean(site.get("kind"), 40)
+
+
 def sites():
     # The sites are joined from several saved records, so an unreadable snapshot
     # fails the tool and can still leave them in the answer.
@@ -258,9 +279,29 @@ def sites():
         raise Fault("site_list could not answer: " + clean(data.get("message"), 400))
     listed, page = rows(data["sites"]), launcher.section(data["page"])
     registration = launcher.section(data["registration"])
+    configured = data.get("configured_sites")
+    configured_list = rows(configured["sites"]) if type(configured) is dict and type(configured.get("sites")) is list else []
     when = "the server snapshot could not be read" if failed else dated(data)
-    print(f"{len(listed)} site{'' if len(listed) == 1 else 's'} · {when}" if listed
-          else f"No site in the saved records. That does not prove that the server has none · {when}")
+    if listed:
+        print(f"{len(listed)} site{'' if len(listed) == 1 else 's'} · {when}")
+    elif configured_list:
+        print(f"No site in Siteworthy's care · {when}")
+        print("Found in web server config (not in Siteworthy care):")
+        for site in configured_list:
+            name = clean(site.get("untrusted_name")) if site.get("untrusted_name") else "name not known"
+            print(f"  {name}  {configured_app_label(site)}")
+        total = configured.get("total_observed")
+        if type(total) is int and total > len(configured_list):
+            print(f"  and {launcher.count(total - len(configured_list), 10 ** 6)} more in web server config")
+        omitted = configured.get("collector_omitted")
+        if type(omitted) is int and omitted > 0:
+            print(f"  {launcher.count(omitted, 10 ** 6)} more left out by the collector")
+        unreadable = configured.get("unreadable_folders")
+        if type(unreadable) is int and unreadable > 0:
+            count_unreadable = launcher.count(unreadable, 10 ** 6)
+            print(f"  {count_unreadable} site folder{'' if count_unreadable == 1 else 's'} could not be read")
+    else:
+        print(f"No site in the saved records. That does not prove that the server has none · {when}")
     for row in listed:
         # A site that a Club server took off its public name and never backed up is not in care.
         care = {"registration", "care-declaration", "selected-site"} & set(row["declared_by"]) or (

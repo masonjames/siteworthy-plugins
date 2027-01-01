@@ -135,9 +135,9 @@ completion never authorizes deployment; never bypass or apply.
   say that sites can be missing. `dokploy_apps_without_domain` counts Dokploy apps in
   no row: `dokploy_projects` names them.
   `dokploy[].app_backup` is Siteworthy's nightly backup of that app: give
-  `last_backup_at` and `last_restore_test`, and call it proven only when that test is
-  `passed`. Name each app in `app_backups.attention`; some are in no row. No
-  `app_backups` means that this reader does not know them.
+  `last_backup_at`, its `reason` and `last_restore_test`, and call it proven only when that
+  test is `passed`. A `reason` can say that the copy is missing: never call it available then.
+  Name each app in `app_backups.attention`; some are in no row. No `app_backups` means that this reader does not know them.
   `restore.last_reported_at` is a report, not proof. Follow
   `page.next_cursor` until it is absent before you count sites. `site_get`
   takes one `site`. `containers.mapping` `not-declared` means unknown, not

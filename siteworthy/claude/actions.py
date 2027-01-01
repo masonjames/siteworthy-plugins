@@ -30,6 +30,7 @@ import changes  # noqa: E402
 gate = changes.gate
 PLAN, UPDATE = "server-packages-plan", "server-packages-update"
 BACKUPS, TEST, DOWNLOAD = "app-backup-list", "app-backup-test", "app-backup-download"
+RESTORE, UNDO = "app-backup-restore", "app-backup-undo"
 IMAGES, IMAGE = "app-image-list", "app-image-update"
 KINDS = ("update-packages", "backups", "app-updates")  # what a page may ask for first; the two lists say which of the rest there are
 FOLDER = "actions"
@@ -49,6 +50,8 @@ APP_SERVICE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 IMAGE_REF = re.compile(r"[a-z0-9][A-Za-z0-9._:/-]{0,254}@sha256:[0-9a-f]{64}")
 TRIAL_END = re.compile(r"(failed|unverified):[a-z0-9-]{1,60}")
 BACKUP_ID = re.compile(r"capture_[0-9a-f]{32}")
+RESTORE_ID = re.compile(r"[0-9a-f]{32}")
+WORK_FOLDER = re.compile(r"/[A-Za-z0-9/_.-]{1,200}")
 SENT = re.compile(r"  \| siteworthy: app-backup-download: sent ([0-9]{1,15}) bytes sha256 ([0-9a-f]{64})")
 ZENITY = "/usr/bin/zenity"
 OSASCRIPT = "/usr/bin/osascript"
@@ -70,19 +73,23 @@ def tool(name, title, description, schema, read=True):
 
 TOOLS = [
     tool("action_plan", "Plan a server change",
-         "Use this when the person wants to install Ubuntu updates or an app's update now, or to test or download an app's backup. Reads "
+         "Use this when the person wants to install Ubuntu updates or an app's update now, or to test, download or restore an app's backup. Reads "
          "the exact change from this server and whether it is possible. Changes nothing. update-packages takes packages, "
          "or security: true for all security updates. backups takes an empty target and lists each app's last backup. "
          "backup-test and backup-download take app and backup_id from that list. with_passwords: true adds the app's "
-         "settings to a download: only when the person asks for them. app-updates takes an empty target and lists the apps "
+         "settings to a download: only when the person asks for them. backup-restore takes app and backup_id too and puts that "
+         "backup in the place of the real app's data. skip_test: true skips the test on a copy first: only when the person "
+         "asks for that. restore-undo takes app and restore_id from that list. app-updates takes an empty target and lists the apps "
          "with a newer image. update-app takes app, service, from and to from that list. after_failed_trial is the plan_id "
          "of an update that stopped because its trial did not pass: only when the person wants it anyway.",
          {"type": "object", "additionalProperties": False, "required": ["kind", "target"], "properties": {
              "kind": {"type": "string", "enum": ["update-packages", "backups", "backup-test", "backup-download",
+                                               "backup-restore", "restore-undo",
                                                "app-updates", "update-app"]},
              "target": {"type": "object", "additionalProperties": False, "properties": {
                  "security": {"type": "boolean"},
                  "app": {"type": "string"}, "backup_id": {"type": "string"}, "with_passwords": {"type": "boolean"},
+                 "skip_test": {"type": "boolean"}, "restore_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
                  "service": {"type": "string"}, "from": {"type": "string"}, "to": {"type": "string"},
                  "after_failed_trial": {"type": "string", "pattern": "^act_[0-9a-f]{32}$"},
                  "packages": {"type": "array", "minItems": 1, "maxItems": MOST, "items": PACKAGE}}}}}),
@@ -349,6 +356,14 @@ def moment(text):
         return None
 
 
+def copy_note(presence):
+    """What to say when the server did not see this backup in the storage in the last two nights, or None."""
+    return None if presence == "present" else {
+        "absent": "The last check did not find this whole backup in your storage.",
+        "incomplete": "The last check found a part of this backup with the wrong size in your storage.",
+    }.get(presence, "Siteworthy does not know if this backup is still in your storage.")
+
+
 def backups_of(values):
     """Each app's last stored backup, as the server's own result file has it."""
     found = []
@@ -359,11 +374,25 @@ def backups_of(values):
             continue
         same = bool(test) and test["capture_id"] == last["capture_id"]
         tested = moment(test["tested_at"]) if test else None
+        put = app.get("restore")
+        if put and not (RESTORE_ID.fullmatch(put["restore_id"]) and moment(put["restored_at"]) and moment(put["captured_at"])
+                        and moment(put["keep_until"])):
+            raise gate.Failed("the server did not give its list")
         found.append({"app": name, "id": last["capture_id"], "at": stamp(moment(last["started_at"])),
-                      "bytes": int(last["sealed_bytes"]),
+                      # An older server does not say it, so it is not known.
+                      "bytes": int(last["sealed_bytes"]), "copy_note": copy_note(app.get("last_backup_presence")),
                       "last_test": test["state"] if test and test["state"] in ("passed", "failed", "unverified", "uncertain")
-                      else "never", "tested_at": stamp(tested) if tested else None, "tested_this_one": same})
+                      else "never", "tested_at": stamp(tested) if tested else None, "tested_this_one": same,
+                      # An older server has no such field, and no restore.
+                      "can_restore": "restore" in app and not (put and put["state"] != "restored"),
+                      "restore": put and {"id": put["restore_id"], "state": "restored" if put["state"] == "restored" else "uncertain",
+                                          "backup_at": stamp(moment(put["captured_at"])), "at": stamp(moment(put["restored_at"])),
+                                          "undo_until": stamp(moment(put["keep_until"]))}})
     return found
+
+
+def noted(backup, text):
+    return " ".join(filter(None, (backup.get("copy_note"), text)))
 
 
 def list_backups(target, server, argv):
@@ -399,9 +428,79 @@ def plan_backup(kind, target, server, argv):
     save(record)
     return {"version": "siteworthy-action-plan-v1", "plan_id": record["plan_id"], "possible": True, "kind": kind,
             "server": where, "title": record["title"], "changes": [], "left_out": [], "overrides": [],
-            "touches": "Nothing on the server changes." if download else "The real app stays as it is.", "services": [],
+            "touches": noted(backup, "Nothing on the server changes." if download else "The real app stays as it is."), "services": [],
             "way_back": "not-needed", "loses": None, "backup": backup, "with_passwords": passwords,
             "expires_at": record["expires_at"]}
+
+
+def plan_restore(kind, target, server, argv):
+    """Put a backup in the place of the real app's data, or get back the data that it replaced."""
+    undo = kind == "restore-undo"
+    key, shape = ("restore_id", RESTORE_ID) if undo else ("backup_id", BACKUP_ID)
+    if (not isinstance(target, dict) or target.keys() - {"app", key} - (set() if undo else {"skip_test"})
+            or not isinstance(target.get("skip_test", False), bool) or not all(isinstance(target.get(k), str) for k in ("app", key))
+            or not APP.fullmatch(target["app"]) or not shape.fullmatch(target[key])):
+        raise gate.Failed(f"target takes app and {key}, as the list of backups shows them" + ("" if undo else ", and skip_test"))
+    values = gate.gate_values(gate.reaches(argv) or "")
+    app = target["app"]
+    backup = next((b for b in backups_of(values) if b["app"] == app), None)
+    if backup is None or not undo and backup["id"] != target[key]:
+        raise Not("changed", f"This is not the last stored backup of {app} any more. Read the list again.")
+    put = backup["restore"]
+    if put and put["state"] == "uncertain":
+        raise Not("uncertain-earlier-change", f"An earlier restore of {app} has no clear end. A person has to look at it first.",
+                  "plan-with-figaro")
+    if undo and (not put or put["id"] != target[key] or put["undo_until"] <= stamp(now())):
+        raise Not("changed", f"The data that this restore of {app} replaced is not kept any more.")
+    if not backup["can_restore"]:
+        raise Not("not-set-up", "This server's Siteworthy is older than this plugin. Update the server first.")
+    where, passed = server or values["host"], backup["tested_this_one"] and backup["last_test"] == "passed"
+    record = {"version": VERSION, "plan_id": "act_" + os.urandom(16).hex(), "kind": kind, "server": where, "host": values["host"],
+              "title": f"Undo the restore of {app} on {where}" if undo else f"Restore the backup of {app} on {where}",
+              "backup": backup, "passed": passed, "skip_test": target.get("skip_test", False) and not passed, "trial": None,
+              "expires_at": stamp(now() + timedelta(minutes=PLAN_MINUTES)), "state": "planned", "text": "", "started_at": None,
+              "ended_at": None, "receipt": None, "needs_restart": None, "old_files": []}
+    forget_old()
+    save(record)
+    return {"version": "siteworthy-action-plan-v1", "plan_id": record["plan_id"], "possible": True, "kind": kind, "server": where,
+            "title": record["title"], "changes": [], "left_out": [],
+            "overrides": [{"code": "test", "text": NO_TEST}] if record["skip_test"] else [],
+            "touches": noted({} if undo else backup, "The app stops for a short time and starts again with the other data."), "services": [],
+            "way_back": "none" if undo else "7-days", "loses": loses(record), "backup": backup, "expires_at": record["expires_at"]}
+
+
+NO_TEST = "This backup did not pass a test. Siteworthy does not know if it works."
+
+
+def loses(record):
+    since = record["backup"]["restore"]["at"] if record["kind"] == "restore-undo" else record["backup"]["at"]
+    return f"Everything that {record['backup']['app']} saved from {local(since)} until now ({local(stamp(now()))})."
+
+
+def restore_words(record):
+    backup, app = record["backup"], record["backup"]["app"]
+    lose = f"YOU LOSE: {loses(record)}"
+    if record["kind"] == "restore-undo":
+        put = backup["restore"]
+        return "\n".join([
+            f"{record['title']}?", "", f"Restored: {local(put['at'])}", f"From the backup of: {local(put['backup_at'])}", "", lose,
+            "No button brings that back.", "",
+            f"The server stops {app}, gives it back the data from before the restore, and starts it with the version and settings "
+            "it has now. The app is offline for that time.",
+            "No other change can start on this server until it is done."])
+    put = backup["restore"]
+    test = ("The server does not test this backup again: it passed." if record["passed"] else
+            "The server does NOT test this backup first." if record["skip_test"] else
+            "The server first restores this backup in a closed copy. If that does not pass, the real app is not touched.")
+    return "\n".join([
+        *([NO_TEST.upper(), ""] if record["skip_test"] else []), *backup_facts(record), lose,
+        *([f"After this you can't undo the earlier restore of {local(put['at'])} any more. The data from before it is then out of reach."]
+          if put and put["undo_until"] > stamp(now()) else []), "",
+        f"1. {test}", f"2. It stops {app} and puts its data aside, for 7 days. Until then you can undo this.",
+        "3. It puts the backup's data in and starts the app with the version and settings it has now.",
+        "4. If the app does not work then, its own data comes back by itself.",
+        "This can take more than an hour. The app is offline only for steps 2 to 4.",
+        "No other change can start on this server until it is done."])
 
 
 # Why the server can't say whether an app has a newer version.
@@ -524,6 +623,8 @@ def make_plan(kind, target, server, argv):
         return plan_update(target, server, argv)
     if kind == "backups":
         return list_backups(target, server, argv)
+    if kind in TYPED:
+        return plan_restore(kind, target, server, argv)
     if kind in ("backup-test", "backup-download"):
         return plan_backup(kind, target, server, argv)
     if kind != "update-packages":
@@ -545,7 +646,7 @@ def make_plan(kind, target, server, argv):
                                               f"{server or values['host']}",
               "changes": [{k: o[k] for k in ("name", "architecture", "from", "to")} for o in offers],
               "security": security, "services": services, "services_read": plan["services_read"] is True,
-              "unchecked": any(o.get("unchecked") is True for o in offers),
+              "unchecked": [o["name"] for o in offers if o.get("unchecked") is True],
               "restart_waits": plan["restart_server"] is True, "left_out": left_out,
               "expires_at": stamp(at + timedelta(minutes=PLAN_MINUTES)), "state": "planned", "text": "",
               "started_at": None, "ended_at": None, "receipt": None, "needs_restart": None, "old_files": []}
@@ -580,12 +681,16 @@ def local(text):
     return at.astimezone().strftime("%Y-%m-%d %H:%M") if at else "an unknown time"
 
 
-def backup_words(record):
+def backup_facts(record):
     backup = record["backup"]
     tested = ("never" if backup["last_test"] == "never" else f"{backup['last_test']}, {local(backup['tested_at'])}"
               + ("" if backup["tested_this_one"] else ", an earlier backup"))
-    lines = [f"{record['title']}?", "", f"Backup of: {local(backup['at'])}", f"Size: about {size(backup['bytes'])}",
-             f"Last restore test: {tested}", ""]
+    return [f"{record['title']}?", "", f"Backup of: {local(backup['at'])}", f"Size: about {size(backup['bytes'])}",
+            f"Last restore test: {tested}", *([backup["copy_note"]] if backup.get("copy_note") else []), ""]
+
+
+def backup_words(record):
+    lines = backup_facts(record)
     if record["kind"] == "backup-test":
         return "\n".join(lines + [
             "The server restores it into a closed copy beside the real app, checks it and removes it.",
@@ -599,20 +704,34 @@ def backup_words(record):
         "No other change can start on this server until it is done."])
 
 
+def unchecked_note(record):
+    unchecked = record.get("unchecked")
+    if not unchecked:
+        return ""
+    if unchecked is True or (len(unchecked) == len(record["changes"]) and len(record["changes"]) > 1):
+        what = "what each one needs"
+    else:
+        names = list(dict.fromkeys(unchecked))
+        what = f"what {names[0]} needs" if len(names) == 1 else f"what these need: {', '.join(names)}"
+    return f"The server had no time to check {what}. If one is missing, it changes nothing and says so."
+
+
 def words(record):
     """What the person reads before the yes: the whole change."""
     if record["kind"] == "update-app":
         return update_words(record)
+    if record["kind"] in TYPED:
+        return restore_words(record)
     if record["kind"] != "update-packages":
         return backup_words(record)
     later = sum(row["reason"] == "next-round" for row in record["left_out"])
+    note = unchecked_note(record)
     return "\n".join([
         f"{record['title']}?", "",
         *(f"{c['name']}  {c['from']} -> {c['to']}" for c in record["changes"]), "",
         "They install now, not in tonight's Ubuntu run." if record["security"] else "They install now.", touches(record),
         *([f"{count(later, 'more security update')} can follow after this."] if later else []),
-        *(["The server had no time to check what each one needs. If one is missing, it changes nothing and says so."]
-          if record["unchecked"] else []),
+        *([note] if note else []),
         "There is no automatic way back: Ubuntu can have removed the old version.",
         "The server itself does not restart."
         + (" It already waits for a restart." if record["restart_waits"] else "")])
@@ -620,15 +739,26 @@ def words(record):
 
 # --- The window ------------------------------------------------------------------------
 
-LABELS = {"update-packages": "Install now", "update-app": "Update now", "backup-test": "Test now", "backup-download": "Download"}
+LABELS = {"update-packages": "Install now", "update-app": "Update now", "backup-test": "Test now", "backup-download": "Download",
+          "backup-restore": "Restore now", "restore-undo": "Undo now"}
+TYPED = ("backup-restore", "restore-undo")  # the yes for these is the app's name, typed by the person
+TYPE_IT = "To go on, type the app's name here:"
 
 
 def window(record):
     """The command that shows the change and exits 0 only for the person's yes, or None."""
     label = LABELS[record["kind"]]
     text, title = words(record), "Siteworthy"
+    app = record["backup"]["app"] if record["kind"] in TYPED else None
     if sys.platform == "darwin" and os.access(OSASCRIPT, os.X_OK):
         # No is the default button, and closing or waiting is a no.
+        if app:  # another name than the app's only shows the window again
+            return [OSASCRIPT, "-e", "on run a", "-e", "activate", "-e", "repeat",
+                    "-e", 'set r to display dialog (item 1 of a) with title (item 2 of a) default answer "" buttons {"Not now", (item 3 of a)} '
+                          f'default button "Not now" cancel button "Not now" giving up after {WINDOW_SECONDS}',
+                    "-e", 'if gave up of r or button returned of r is not (item 3 of a) then error number -128',
+                    "-e", "considering case", "-e", "if text returned of r is (item 4 of a) then exit repeat", "-e", "end considering",
+                    "-e", "end repeat", "-e", "end run", f"{text}\n\n{TYPE_IT} {app}", title, label, app]
         return [OSASCRIPT, "-e", "on run a", "-e", "activate",
                 "-e", 'set r to display dialog (item 1 of a) with title (item 2 of a) buttons {"Not now", (item 3 of a)} '
                       f'default button "Not now" cancel button "Not now" giving up after {WINDOW_SECONDS}',
@@ -636,8 +766,12 @@ def window(record):
                 "-e", "end run", text, title, label]
     if sys.platform.startswith("linux") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) \
             and os.access(ZENITY, os.X_OK):
-        return [ZENITY, "--question", "--no-markup", "--default-cancel", "--title", title, "--text", text,
+        asks = [ZENITY, "--question", "--no-markup", "--default-cancel", "--title", title, "--text", text,
                 "--ok-label", label, "--cancel-label", "Not now", "--timeout", str(WINDOW_SECONDS)]
+        if app:  # a second window takes the name
+            return ["/bin/sh", "-c", 'n=$1; z=$2; shift 2; "$z" "$@" && [ "$("$z" --entry --title Siteworthy --text '
+                    f'"{TYPE_IT}" --timeout {WINDOW_SECONDS})" = "$n" ]', "sh", app, *asks]
+        return asks
     return None
 
 
@@ -728,6 +862,13 @@ def call_of(record):
                        "to": offer["to"].rsplit(":", 1)[1], "despite": record["despite"]}, {}, \
             "Approved. Your key signs it, then the server backs up the app, tries the new version on a copy and updates it."
     fields = {"app": record["backup"]["app"], "capture": record["backup"]["id"]}
+    if record["kind"] == "backup-restore":
+        return RESTORE, {**fields, "trial": "skip" if record["skip_test"] else "run"}, {}, \
+            "Approved. Your key signs it, then the server gets the backup" + ("" if record["passed"] or record["skip_test"] else
+                                                                            ", tests it on a copy") + " and restores the app."
+    if record["kind"] == "restore-undo":
+        return UNDO, {"app": fields["app"], "restore": record["backup"]["restore"]["id"]}, {}, \
+            "Approved. Your key signs it, then the server gives the app its earlier data back."
     if record["kind"] == "backup-test":
         return TEST, fields, {}, "Approved. Your key signs it, then the server restores a copy and checks it."
     return DOWNLOAD, {**fields, "passwords": "yes" if record["passwords"] else "no"}, {}, \
@@ -741,6 +882,10 @@ def lost(record):
     if record["kind"] == "backup-test":
         return "failed", ("The result did not come back. The real app was not touched. The test can still run: look at the "
                           "list of backups in some minutes.")
+    if record["kind"] in TYPED:
+        return "uncertain", ("The connection broke after your approval. The server goes on, and it can still give the app its own "
+                             "data back. What the app saved since the restore then stays on the server for 7 days, in a folder "
+                             ".siteworthy-restore-… beside its data. Look at the app, and at the list of backups in an hour.")
     if record["kind"] == "update-app":
         return "uncertain", ("The connection broke after your approval. The update can still run on the server, and it can "
                              "still put the old version back. Look at the list of app updates in an hour.")
@@ -788,6 +933,8 @@ def carry_out(record, yes, child, into=None):
         return settle_test(record, lines, receipt)
     if record["kind"] == "update-app":
         return settle_update(record, code, lines, receipt)
+    if record["kind"] in TYPED:
+        return settle_restore(record, code, lines, receipt)
     settle_download(record, lines, receipt, into)
 
 
@@ -871,7 +1018,83 @@ NOT_UPDATED = {
     "backup-not-stored": "The new backup did not reach your storage.",
     "earlier-capture": "A backup that was cut off has to be cleared first. A person has to look at it.",
     "earlier-trial": "A part of an earlier copy is left on the server. A person has to look at it.",
+    "earlier-restore": "An earlier restore of this app has no clear end. A person has to look at it.",
 }
+# Why the server did not restore an app. It was not touched.
+NOT_RESTORED = {
+    **{k: NOT_UPDATED[k] for k in ("stopped", "interrupted", "earlier-trial", "earlier-restore")},
+    "busy": "The nightly backup, a test, an update or another restore runs on the server now. Try again later.",
+    "changed": "The app has a newer backup now, or it was started again in the meantime. Read the list again.",
+    "earlier-update": NOT_UPDATED["update-earlier-update"],
+    "database-elsewhere": "Its settings name a database outside the app, such as one at Neon. The backup does not have that data.",
+    "disk-space": "The server has too little free disk space: it keeps the old data beside the new.",
+    "shared-data": "It shares its data with another app.",
+    "own-disk": "A part of its data is a disk of its own, so the old data can't be put aside there.",
+    "new-data-place": "The app has a place for data now that the backup does not have.",
+    "service-missing": "The backup has a part that the app does not have any more, or that is not running.",
+    "not-here": "The app does not run on this server now.",
+    "nothing-to-restore": "The backup has no data of this app.",
+    "time-limit": "It took too long to prepare the data.",
+    "old-data-missing": "The data from before the restore is not on the server any more.",
+    **{k: "The app keeps its data in other places now." for k in ("data-moved", "nested-data")},
+}
+
+
+def on_server(result, command, rest):
+    """A command for a person to copy. Only a plain path that the server named goes in it."""
+    folder = str(result.get("work_dir", ""))
+    known = WORK_FOLDER.fullmatch(folder) is not None
+    return (f"run this on the server now{'' if known else ', with the folder of the app backups'}: "
+            f"sudo siteworthy {command} --work-dir {folder if known else 'FOLDER'} {rest}")
+
+
+def settle_restore(record, code, lines, receipt):
+    result, undo = None, record["kind"] == "restore-undo"
+    for line in lines:
+        if line.startswith("  | {"):
+            with contextlib.suppress(ValueError):
+                value = json.loads(line[4:])
+                if isinstance(value, dict) and value.get("version") == ("app-backup-undo-v1" if undo else "app-backup-restore-v1"):
+                    result = value
+    if result is None:
+        return finish(record, *lost(record), receipt=receipt)
+    app, note = record["backup"]["app"], "" if receipt else NO_RECEIPT
+    reason, trial = gate.plain(str(result.get("reason", "")))[:80], str(result.get("trial", ""))
+    until = local(str(result.get("keep_until", "")))
+    if result["state"] == "restored" and code == 0 and not undo:
+        return finish(record, "done", f"{app} runs with its data of {local(record['backup']['at'])}, and it passed its checks. You can undo "
+                      f"this until {until}: the list of backups has it.{note}", receipt=receipt)
+    if result["state"] == "undone" and code == 0 and undo:
+        return finish(record, "done", f"{app} has the data from before the restore again, and it passed its checks.{note}", receipt=receipt)
+    problem = gate.plain(str(result.get("return_problem", "")))[:80]
+    put = str(result.get("restore_id", ""))
+    folder = f".siteworthy-restore-{put if RESTORE_ID.fullmatch(put) else '…'}"
+    if result["state"] == "undone" and problem and undo:
+        return finish(record, "uncertain", f"{app} has the data from before the restore again, but something is still wrong with it "
+                      f"({problem}). It may be DOWN. A person has to look at it now.{note}", receipt=receipt)
+    if result["state"] == "returned":
+        return finish(record, "returned", f"{app} did not work with the backup's data ({reason}), so it has its own data back. "
+                      + (f"Look at the app now: something is still wrong with it ({problem})." if problem else
+                         "That data is as it was when the restore stopped the app.")
+                      + f" What the app saved after that stays on the server for 7 days, in the folder {folder} beside its data.{note}",
+                      receipt=receipt)
+    if result["state"] == "refused" and reason == "trial" and TRIAL_END.fullmatch(trial):
+        what = (f"The backup did not pass its test on a copy ({trial.replace(':', ', ')})." if trial.startswith("failed") else
+                f"The backup started on a copy, but there was nothing to compare it with ({trial.split(':')[1]}), so that proves nothing.")
+        return finish(record, "failed", f"{app} was not touched. {what} "
+                      f"You can restore it without the test: that is a new approval.{note}", receipt=receipt, trial=trial)
+    if result["state"] == "refused" and reason in ("trial-copy-left", "not-removed"):
+        return finish(record, "uncertain", f"{app} was not touched, but a part of a copy may be left on the server. A person has to look "
+                      f"at it.{note}", receipt=receipt)
+    if result["state"] == "refused":
+        why = NOT_RESTORED.get(reason) or NOT_TESTED.get(reason) or f"The server says: {reason}."
+        return finish(record, "failed", f"{app} was not touched. {why}{note}", receipt=receipt)
+    command = on_server(result, "app-backup-undo", f"--app {app} --restore-id {put}") if RESTORE_ID.fullmatch(put) else ""
+    finish(record, "uncertain", f"The server can't say how it ended for {app} ({reason}), and the app may be DOWN. A person has to look at "
+           f"it now. Its data from before the restore is still on the server. To give it back, {command or 'ask Figaro.'} "
+           f"If that says changed, the server gave it back already, and what the app saved since the restore is in {folder} "
+           f"beside its data.{note}",
+           receipt=receipt)
 
 
 def settle_update(record, code, lines, receipt):
@@ -908,8 +1131,7 @@ def settle_update(record, code, lines, receipt):
         return finish(record, "failed", f"{app} was not updated. {why}{kept}{note}", receipt=receipt)
     if reason == "still-paused":
         return finish(record, "uncertain", f"{app} was not updated, and it may be DOWN: the server paused it for the backup and could not "
-                      "start it again. Run this on the server now, with the folder of the app backups: "
-                      f"sudo siteworthy app-backup-night --work-dir FOLDER --resume-only{note}", receipt=receipt)
+                      f"start it again. To start it, {on_server(result, 'app-backup-night', '--resume-only')}{note}", receipt=receipt)
     finish(record, "uncertain", f"The server can't say how the update of {app} ended ({reason}). A person has to look at the app "
            f"now.{kept}{note}", receipt=receipt)
 
@@ -1015,7 +1237,8 @@ def approve(plan_id):
             print(words(record) + "\n", flush=True)
             record.update(state="waiting-for-you", text="Answer in your terminal.")
             save(record)
-            carry_out(record, lambda: gate.ask(call_of(record)[0], record["host"]), {}, into)
+            carry_out(record, lambda: gate.ask(call_of(record)[0], record["host"], *(
+                [record["backup"]["app"]] if record["kind"] in TYPED else [])), {}, into)
         print(record["text"])
         return {"done": 0, "uncertain": 4}.get(record["state"], 3)
     finally:
@@ -1060,7 +1283,8 @@ def sentence(value):
         return value["text"]
     if value["version"] == "siteworthy-backups-v1":
         return "\n".join([f"Last stored backup of {count(len(value['backups']), 'app')} on {value['server']}:"] + [
-            f"{b['app']}  {b['at']}  {size(b['bytes'])}  last restore test: {b['last_test']}  {b['id']}" for b in value["backups"]])
+            f"{b['app']}  {b['at']}  {size(b['bytes'])}  last restore test: {b['last_test']}  {b['id']}"
+            + (f"  {b['copy_note']}" if b["copy_note"] else "") for b in value["backups"]])
     if value["version"] == "siteworthy-app-updates-v1":
         rows = [r for r in value["services"] if r["state"] == "newer"]
         rest = sum(r["state"] == "unknown" for r in value["services"])

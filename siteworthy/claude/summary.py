@@ -67,7 +67,7 @@ MCP_LINE = re.compile(
     r"snapshot (?:" + AGE + r"|stale|age not established \(reader clock\)) · care "
     r"(?:not declared|[0-9]{1,7} of [0-9]{1,7} fresh · (?:source integrity (?:verified|not verified)|server records (?:read, not signed|not read)))"
     r"(?: · (?:server restore (?:proven|proof too old|check failed|not proven|not known); )?"
-    r"(?:[0-9]{1,7} of [0-9]{1,7} site restores proven(?:, [0-9]{1,7} too old)?(?:, [0-9]{1,7} failed)?|site restores not known))?"
+    r"(?:[0-9]{1,7} of [0-9]{1,7} site restores proven|site restores not known)(?:, [0-9]{1,7} too old)?(?:, [0-9]{1,7} failed)?)?"
     r"(?: · (?:1 check|[0-9]{1,7} checks) not read)?"
     r"|partial snapshot " + AGE + r" · containerd comparison refused · care not declared"
 )
@@ -1254,15 +1254,20 @@ def open_failures(data):
     return [f for f in data["failures"] if f != {"source": "host-service-image", "class": "refused"}]
 
 
+def selected_scope(freshness, care):
+    # Only two absent labels mean host scope. A label never grants access.
+    if "evidence_scope" not in freshness and "evidence_scope" not in care:
+        return None
+    scope = section(freshness["evidence_scope"])
+    if (scope != section(care["evidence_scope"]) or scope.get("kind") != "selected-site"
+            or not text(scope["untrusted_installation_ref"]) or not text(scope["untrusted_site_ref"])):
+        raise ValueError("selected site")
+    return scope
+
+
 def same_snapshot(freshness, care, inventory_only):
-    # The reader may reload the snapshot between calls. A scope label is a
-    # consistency check only, never permission to read another site.
-    scoped = "evidence_scope" in freshness or "evidence_scope" in care
-    if scoped:
-        scope = section(freshness["evidence_scope"])
-        if (scope != care["evidence_scope"] or scope.get("kind") != "selected-site"
-                or not text(scope["untrusted_installation_ref"]) or not text(scope["untrusted_site_ref"])):
-            return False
+    # The reader may reload the snapshot between calls.
+    scoped = selected_scope(freshness, care) is not None
     if "observed_at" not in freshness and "observed_at" not in care:
         # Older inventory-only replies have no care result to age. Never
         # grant this exception to a partial snapshot or a declared check.
@@ -1282,6 +1287,15 @@ def reader_timestamp(observed):
         raise ValueError("reader timestamp")
     second = datetime.datetime.strptime(observed[:19], "%Y-%m-%dT%H:%M:%S")
     return second, int((match[1] or "").ljust(9, "0"))
+
+
+def snapshot_age(freshness):
+    # Go's Duration.Seconds can be fractional. A fresh snapshot is at most a day old.
+    age, stale = freshness["age_seconds"], freshness["stale"]
+    if (type(stale) is not bool or type(age) not in (int, float)
+            or not 0 <= age <= (10 ** 12 if stale else 86400)):
+        raise ValueError("snapshot age")
+    return age
 
 
 def partial_inventory(freshness, care):
@@ -1487,22 +1501,83 @@ SERVER_RESTORE = {
 }
 
 
-def recovery_words(proof):
+def current_proof(stamp, limit, freshness, care):
+    """Check dates against this reader's clock, never the member's computer."""
+    at = reader_timestamp(stamp)
+    # Inventory was read first in the same ten-second exchange. No proof
+    # can already have expired then, even if care carries an earlier clock.
+    observed, nanos = reader_timestamp(freshness["observed_at"])
+    age = (observed - at[0]).total_seconds() + (nanos - at[1]) / 1e9 + snapshot_age(freshness)
+    if not -10 <= age <= limit:
+        return False
+    status = section(care.get("care_status", {}))
+    if "evaluated_at" not in status:
+        return True
+    now, nanos = reader_timestamp(status["evaluated_at"])
+    return 0 <= (now - at[0]).total_seconds() + (nanos - at[1]) / 1e9 <= limit
+
+
+def recovery_sites(freshness, care):
+    """The start line and first-week goal must agree on the same evidence.
+    Compact answers carry counts alone. Full answers may omit a tail of sites."""
+    sites = section(care["recovery_proof"]["sites"])
+    snapshot_age(freshness)  # Compact answers have no dated rows to check below.
+    total = count(sites["total"], 10 ** 6)
+    remaining = {"verified": count(sites["proven"], total), "stale": count(sites.get("stale", 0), total),
+                 "failed": count(sites.get("failed", 0), total)}
+    remaining["other"] = total - sum(remaining.values())
+    scope = selected_scope(freshness, care)
+    if type(sites["known"]) is not bool or remaining["other"] < 0 or (scope is not None and total > 1):
+        raise ValueError("site restore counts")
+    # An unusable clock or proof date invalidates success, not the failure counts.
+    current = all(view["reader_clock_status"] == "ok" for view in (freshness, care))
+    if "rows" not in sites and "rows_omitted" not in sites:
+        return sites, current
+    rows = sites["rows"]
+    if type(rows) is not list or not rows or len(rows) + count(sites.get("rows_omitted", 0), total) != total:
+        raise ValueError("site restore rows")
+    for row in rows:
+        state = text(section(row)["state"])
+        site = text(row["untrusted_site_id"])
+        if state not in SERVER_RESTORE or not site or (scope is not None and site != scope["untrusted_site_ref"]):
+            raise ValueError("site restore scope")
+        key = state if state in remaining else "other"
+        remaining[key] -= 1
+        if remaining[key] < 0:
+            raise ValueError("site restore count contradicted by a row")
+        if state == "verified" and current:
+            try:
+                limit = count(row["max_age_seconds"], 2 ** 63 - 1)
+                current = limit > 0 and current_proof(row["last_proven_at"], limit, freshness, care)
+            except (KeyError, ValueError, TypeError):
+                current = False
+    return sites, current
+
+
+def recovery_words(freshness, care):
     """The reader's one recovery answer in fixed words, or None when it gave none
     this hint understands. The server copy and the sites are separate claims."""
     try:
-        sites = section(proof["sites"])
-        if type(sites["known"]) is not bool:
-            return None
+        proof = section(care["recovery_proof"])
+        server = text(section(proof["server"])["state"]) if "server" in proof else None
+        try:
+            sites, current = recovery_sites(freshness, care)
+        except (KeyError, ValueError, TypeError):
+            # Bad site rows cannot clear a separately reported server warning.
+            if server is None or server == "verified":
+                return None
+            return SERVER_RESTORE[server] + "; site restores not known"
+        if not current and server == "verified":
+            server = None
         words = "site restores not known"
         if sites["known"]:
-            total = count(sites["total"], 10 ** 6)
-            words = "%d of %d site restores proven" % (count(sites["proven"], total), total)
+            if current:
+                words = "%d of %d site restores proven" % (sites["proven"], sites["total"])
             for key, word in (("stale", "too old"), ("failed", "failed")):
-                if count(sites.get(key, 0), total):
+                if sites.get(key, 0):
                     words += ", %d %s" % (sites[key], word)
-        if "server" in proof:
-            words = SERVER_RESTORE[text(section(proof["server"])["state"])] + "; " + words
+        if server is not None:
+            words = SERVER_RESTORE[server] + "; " + words
         return words
     except (KeyError, ValueError, TypeError):
         return None
@@ -1518,27 +1593,30 @@ def site_restore_proven(freshness, care):
         if freshness["stale"] is not False or not (collected(freshness) and collected(care)):
             return False
         if "recovery_proof" in care:
-            sites = section(care["recovery_proof"]["sites"])
-            if type(sites["known"]) is not bool:
-                return False
+            sites, current = recovery_sites(freshness, care)
             if sites["known"]:
-                total = count(sites["total"], 10 ** 6)
-                rest = sum(count(sites.get(key, 0), total) for key in ("stale", "failed"))
-                return 1 <= count(sites["proven"], total) <= total - rest
+                return current and sites["proven"] > 0
+        if selected_scope(freshness, care) is not None:
+            return False  # A selected-site reader never supplies host app backups.
         backups = section(care["app_backups"])
         return (backups["available"] is True and backups["stale"] is False
-                and any(app_restore_proven(section(app)) for app in backups["listed"]))
+                and any(app_restore_proven(app, freshness, care) for app in backups["listed"]))
     except (KeyError, ValueError, TypeError):
         return False
 
 
-def app_restore_proven(app):
+def app_restore_proven(app, freshness, care):
     """The reader's own rule for a proven app, on an app it still backs up. A
     row keeps its last results while a run is in progress. The reader leaves out
     a mark that is false."""
-    test = section(app.get("last_restore_test", {}))
-    return (app["state"] == "fresh" and test.get("state") == "passed"
-            and all(test.get(mark, False) is False for mark in ("older_than_90_days", "age_unknown")))
+    try:
+        test = section(section(app)["last_restore_test"])
+        return (app["state"] == "fresh" and test["state"] == "passed"
+                and all(test.get(mark, False) is False for mark in ("older_than_90_days", "age_unknown"))
+                and current_proof(app["last_backup_at"], 30 * 3600, freshness, care)
+                and current_proof(test["tested_at"], 90 * 86400, freshness, care))
+    except (KeyError, ValueError, TypeError):
+        return False  # Another app may still have a complete result.
 
 
 def mcp_status(replies):
@@ -1551,14 +1629,7 @@ def mcp_status(replies):
             data.append(section(replies[ident]["structuredContent"]))
         freshness, care = data
         stale = freshness["stale"]
-        age = freshness["age_seconds"]
-        if (type(stale) is not bool or type(age) not in (int, float)
-                or not 0 <= age <= 10 ** 12):
-            return None
-        # The reader calls a snapshot stale past a day: an age beyond that
-        # with stale false contradicts itself and is not read as fresh.
-        if not stale and age > 86400:
-            return None
+        age = snapshot_age(freshness)
         status = section(care["care_status"])
         availability = text(status["availability"])
         expected = count(status["expectations"], 10 ** 6)
@@ -1642,9 +1713,14 @@ def mcp_status(replies):
     unread_words = " · %d check%s not read" % (unread, "" if unread == 1 else "s") if unread else ""
     if unread:
         word = "needs attention"
-    recovery = recovery_words(care.get("recovery_proof"))
-    if recovery and printable(line + " · " + recovery + unread_words):
-        line += " · " + recovery
+    recovery = recovery_words(freshness, care)
+    if recovery:
+        detail = line + " · " + recovery
+        if not printable(detail + unread_words) and "site restores not known," in recovery:
+            # Keep the server warning even when the site counts will not fit.
+            detail = line + " · " + recovery.partition(",")[0]
+        if printable(detail + unread_words):
+            line = detail
     line += unread_words
     return word, line
 

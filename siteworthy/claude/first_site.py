@@ -314,6 +314,42 @@ def spent(step, record, site):
                 "site name. If it is not clear, ask in the members' channel before you change anything.")
 
 
+def backup_time(record, now):
+    # Match the care reader's one-minute allowance for a backup finishing during the read.
+    at = moment(record.get("finished_at"))
+    if at and at.tzinfo and at.year > 1 and at <= now + timedelta(minutes=1):
+        return min(at, now)
+
+
+def backup_result(backup, now):
+    """Keep a previous success visible, even when the newest attempt needs checking."""
+    good, last = backup.get("last_good"), backup.get("last")
+    if good is None and last is None:
+        return None, None
+    at = backup_time(good, now) if good and good.get("state") == "complete" else None
+    state = last.get("state") if last else None
+    if state in ("refused", "incomplete", "failed") or (state == "complete" and at):
+        return at, None
+    if state in ("pending", "reserved"):
+        pause = ("The latest backup has no recorded result yet. Wait a few minutes, then check the status again. "
+                 "If it stays unfinished, ask in the members' channel before trying again.")
+    else:
+        pause = ("The server could not confirm the latest backup result. Ask the person who manages the server "
+                 "to check the backup records before starting another backup or restore test.")
+    if at:
+        pause += f" The last confirmed backup was on {day(at.isoformat())}."
+    return at, pause
+
+
+def restore_pause(restore):
+    if restore and restore["state"] == "not-finished":
+        return ("The latest restore test has no recorded result yet. Wait a few minutes, then check the status again. "
+                "If it stays unfinished, ask in the members' channel before starting another test.")
+    if restore and restore["state"] not in ("complete", "incomplete", "refused", "failed"):
+        return ("The server could not confirm the latest restore result. Ask the person who manages the server to "
+                "check the restore records before starting another test.")
+
+
 def restore_test(facts, site, good, before):
     return Step("run", "Test the backup: rebuild the site from it in private, check it, then remove the test copy." + before,
                 "restore-test", {"site": site, "occurrence": good["occurrence"], "capture": good["capture_id"],
@@ -406,25 +442,35 @@ def next_step(facts, records, server):
     renew = dict(base, plan_sha256=backup["plan_sha256"])
     if moment(backup["expires_at"]) - now < timedelta(days=RENEW_DAYS):
         return Step("run", f"Renew the nightly backup for 90 days. It ends on {day(backup['expires_at'])}.", "backup-renew", renew)
-    good, last = backup["last_good"], backup["last"]
-    if good is None:
+    good_at, pause = backup_result(backup, now)
+    if pause:
+        return Step("wait", pause)
+    last = backup["last"]
+    if good_at is None or backup["last_good"].get("local_copy_unavailable"):
         before = "" if last is None else f" The last one did not finish ({why(last)})."
+        if good_at:
+            before += (f" The last confirmed backup was on {day(good_at.isoformat())}. "
+                       "The server could not confirm a local copy for a restore test.")
         if last and why(last).startswith("upload"):
             before += f" Check the bucket and its storage key; to enter a new key, run on the server:\n  {STORE_COMMAND}"
         return Step("run", f"Back up {name} now: copy it, seal it, send it to your bucket and read it back." + before, "backup", base)
     restore = site["restore"]
+    if pause := restore_pause(restore):
+        return Step("wait", pause)
     tested = restore and restore["state"] == "complete" and moment(restore["finished_at"])
     if not tested or now - tested > timedelta(days=RETEST_DAYS):
         before = "" if not restore else (f" The last test was on {day(restore['finished_at'])}." if tested else
                                          f" The last test did not pass ({why(restore)}).")
-        return restore_test(facts, name, good, before)
-    text = [f"{name} is in care at {facts['url']}.", f"Last good backup: {day(good['finished_at'])}, in your bucket and read back.",
-            f"Restore test: passed on {day(restore['finished_at'])}, from the copy of that night kept on the server.",
+        return restore_test(facts, name, backup["last_good"], before)
+    text = [f"{name} is in care at {facts['url']}.", f"Last good backup: {day(good_at.isoformat())}, saved to your bucket and read back.",
+            f"Restore test: passed on {day(restore['finished_at'])}, using the local copy available at the time.",
             f"The nightly backup is set until {day(backup['expires_at'])}. Run this command again in the month before that to "
             "renew it, and about once a month to test a backup."]
-    if last["occurrence"] != good["occurrence"] and last["state"] != "pending":
-        text.append(f"Needs a look: the newest backup did not finish ({why(last)}, {day(last['finished_at'])}).")
-    elif now - moment(good["finished_at"]) > timedelta(hours=36):
+    if last["state"] != "complete":
+        at = backup_time(last, now)
+        when = f", {day(at.isoformat())}" if at else ""
+        text.append(f"Needs a look: the newest backup did not finish ({why(last)}{when}).")
+    elif now - good_at > timedelta(hours=36):
         text.append("Needs a look: there is no good backup from the last night.")
     return Step("done", "\n".join(text))
 
@@ -443,14 +489,21 @@ def offer(name, site, facts, records, server):
     routed = has["route"] is not None and has["route"]["state"] == "routed"
     if name in ("backup", "backup-renew", "restore-test") and backup is None:
         return "The nightly backup is not set up yet."
-    if name == "backup":
-        return Step("run", f"Back up {site} now: copy it, seal it, send it to your bucket and read it back.", name, base)
     if name == "backup-renew":
         return Step("run", f"Renew the nightly backup for 90 days. It ends on {day(backup['expires_at'])}.", name,
                     dict(base, plan_sha256=backup["plan_sha256"]))
-    if name == "restore-test":
-        if backup["last_good"] is None:
+    if name in ("backup", "restore-test"):
+        good_at, pause = backup_result(backup, moment(records["at"]))
+        if pause:
+            return pause
+        if name == "backup":
+            return Step("run", f"Back up {site} now: copy it, seal it, send it to your bucket and read it back.", name, base)
+        if pause := restore_pause(has["restore"]):
+            return pause
+        if good_at is None:
             return "There is no complete backup to test yet."
+        if backup["last_good"].get("local_copy_unavailable"):
+            return "The server could not confirm a local copy for a restore test. Make a new backup first."
         return restore_test(facts, site, backup["last_good"], "") if facts else ELSEWHERE
     if name == "unroute" and routed and has["unroute"] is None:
         if backup is not None:
@@ -487,13 +540,14 @@ def send(gate, facts, step, **how):
 def show_status(facts, records, step):
     site = site_of(records, facts["site"])
     backup = site["backup"] or {}
+    good_at, _ = backup_result(backup, moment(records["at"]))
     done = lambda record, state: record is not None and record["state"] == state  # noqa: E731
     lines = ((site["export"], "the export is on the server"), (done(site["kept"], "kept"), "a checked copy is kept"),
              (done(site["route"], "routed"), "it has its public name"), (done(site["https"], "secured"), "HTTPS is on"),
              (records["store"] is not None, "the server knows your backup bucket"),
              (bool(backup.get("timer_on")), "the nightly backup is on"),
-             (bool(backup.get("last_good")), "a backup is in your bucket"),
-             (done(site["restore"], "complete"), "a restore test passed"))
+             (bool(good_at), "a backup was saved to your bucket"),
+             (done(site["restore"], "complete"), "the latest restore test passed"))
     print(f"{facts['site']} for {facts['url']}:")
     for ok, text in lines:
         print(f"  [{'x' if ok else ' '}] {text}")

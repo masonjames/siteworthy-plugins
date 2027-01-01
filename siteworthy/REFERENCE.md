@@ -826,7 +826,7 @@ only `_meta`. Use `care_events` with no arguments (`{}`) or one non-empty `curso
 string of at most 4096 characters, also capped at 4096 decoded bytes to match
 the server. For `care_events`, `_meta` and other invalid arguments receive
 `care_events takes no arguments or one cursor`. `incident_list`, `care_timers`, `session_activity`,
-`dokploy_live`, `history_sources` and `ops_record` take `{}`. `incident_get` takes one `id`. `site_list` takes a limit
+`dokploy_live`, `history_sources`, `ops_record` and `rollout_status` take `{}`. `incident_get` takes one `id`. `site_list` takes a limit
 or cursor, and `site_get` one `site`. The list reads, `host_packages`, `dokploy_projects`
 and the fleet reads take the limit, cursor and filters in their schemas.
 `dokploy_live_service` and `dokploy_live_logs` take one listed `type` and one
@@ -1039,10 +1039,16 @@ should bind each confirmed move and its rehearsal or cutover receipt to the
 authenticated agency, server and site; a missing or stale source must stay
 unknown. Agency sign-in and the verified move-in feed are not supplied by
 the Club sign-in. For self-hosted agencies, repeat the member-owned server
-path for each server. Finish by offering to invite the team. For a connected
-server, the operator supplies the verified member kit and the invite for
-that server; each team member runs `sh ~/siteworthy/connect.sh <invite>`
-and privately returns the two public lines only if printed and still needed.
+path for each server.
+
+Even a single-site invite exposes the whole server's saved inventory.
+Have the operator compare current workloads with a fresh inventory.
+Keep mixed or unverified servers owner-only. At the end, offer to invite
+the team only after the operator confirms this server is dedicated to
+this agency. The operator supplies the verified member kit and the invite
+for that server. Each teammate runs `sh ~/siteworthy/connect.sh <invite>`
+and sends the two public lines privately only if setup printed them and
+the operator still needs them.
 [Agency member kit and exchange](../../docs/agency-member-kit.md)
 
 | Client | First look delivery | Client reference checked Dec 1, 2026 |

@@ -310,6 +310,18 @@ def failed_part(f):
     return PARTS.get(f["source"]) or ("Packages" if f["source"].startswith("host-packages/") else None)
 
 
+# Match shared.ts: a denied local check says nothing about access to Dokploy.
+NOT_VISIBLE_WITHOUT_SUDO = "Not visible without sudo"
+NO_DOCKER = "Not found on this server"
+
+
+def sudo_failure(f):
+    source = f["source"]
+    return f["class"] in ("permission", "unauthorized") and (
+        source in ("", "docker", "host", "snap", "tailscale", "service-image", "service-libc", "server-read")
+        or source.startswith(("host-", "docker-", "snap-", "tailscale-", "apt-")))
+
+
 def collection_failures(v):
     return [f for f in v["failures"] if not failed_part(f)]
 
@@ -590,12 +602,22 @@ def app_backups_need(c):
 
 
 # "0 passed" would read as every test failing when none is on record.
+# As restoreTestsOf in the console: the passes and the total come from the same apps, those that get a restore test.
 def restore_tests_word(b):
-    tested = [a for a in b["listed"] if a.get("last_restore_test") is not None and a["state"] != "skipped"
-              and not a.get("left_out_of_restore_tests")]
-    if not (b["listed_omitted"] or tested or b["apps_with_passed_restore_test"]):
+    def proven(a):
+        t = a.get("last_restore_test") or {}
+        return t.get("state") == "passed" and not t.get("older_than_90_days") and not t.get("age_unknown")
+
+    def passed(apps):
+        return sum(map(proven, apps))
+
+    apps = b["listed"]
+    due = [a for a in apps if a["state"] != "skipped" and not a.get("left_out_of_restore_tests")]
+    if b["listed_omitted"] or passed(apps) < b["apps_with_passed_restore_test"]:
+        return f"{num(b['apps_with_passed_restore_test'])} of {num(b['apps'])} apps passed"
+    if not any(a.get("last_restore_test") for a in due):
         return "No results in this record"
-    return f"{num(b['apps_with_passed_restore_test'])} of {num(b['apps'])} apps passed"
+    return f"{num(passed(due))} of {num(b['apps'] - (len(apps) - len(due)))} apps passed"
 
 
 def care_card(everything):
@@ -1158,6 +1180,11 @@ def needs_items(everything):
             add(READ_TITLE[name], counted(collected(read["value"]), "collection failure", "collection failures"), "failed")
         if read["value"]["reader_clock_status"] != "ok":
             add(READ_TITLE[name], f"reader clock {plain(read['value']['reader_clock_status'], 24)}")
+    overview = everything.value("server_overview") if everything["server_overview"]["state"] == "read" else {}
+    unprivileged = get(overview.get("boundary"), "collector_account") == "unprivileged"
+    failures = overview.get("failures", [])
+    # Only this account and failure together establish that the socket was absent.
+    no_docker = unprivileged and any(f["source"] == "docker" and f["class"] == "unreachable" for f in failures)
     parts, sandboxed = {}, False
     for name in READS:
         if everything[name]["state"] == "read" and not everything.independent(name):
@@ -1166,9 +1193,15 @@ def needs_items(everything):
                 if sandboxed_check(v, x):
                     sandboxed = True
                     continue
-                said = f"{plain(x['source'], 40)} {plain(x['class'], 24)}"
-                if failed_part(x) and said not in parts.setdefault(failed_part(x), []):
-                    parts[failed_part(x)].append(said)
+                if sudo_failure(x):
+                    said = NOT_VISIBLE_WITHOUT_SUDO
+                elif no_docker and x["source"] == "docker" and x["class"] == "unreachable":
+                    said = NO_DOCKER
+                else:
+                    said = f"{plain(x['source'], 40)} {plain(x['class'], 24)}"
+                part = failed_part(x)
+                if part and said not in parts.setdefault(part, []):
+                    parts[part].append(said)
     review = prepared_review(everything)
     if everything["server_overview"]["state"] == "read":
         o = everything.value("server_overview")
@@ -1224,7 +1257,17 @@ def needs_items(everything):
             once("Care", f"{w} (from the selected operation)", tone(w))
         log_item(o, native(o, get(o, "care_source")))
     for title, said in parts.items():
-        add(title, f"Not known: {said[0]}" + (f" and {len(said) - 1} more" if len(said) > 1 else ""))
+        if said == [NO_DOCKER]:
+            add(title, NO_DOCKER, "neutral")
+        elif said == [NOT_VISIBLE_WITHOUT_SUDO]:
+            add(title, NOT_VISIBLE_WITHOUT_SUDO)
+        else:
+            others = [s for s in said if s != NOT_VISIBLE_WITHOUT_SUDO]
+            prefix = f"{NOT_VISIBLE_WITHOUT_SUDO}; also " if NOT_VISIBLE_WITHOUT_SUDO in said else "Not known: "
+            add(title, prefix + others[0] + (f" and {len(others) - 1} more" if len(others) > 1 else ""))
+    if ((unprivileged and not no_docker) or any(sudo_failure(f) for f in failures)) and not any(
+            NOT_VISIBLE_WITHOUT_SUDO in said for said in parts.values()):
+        add("Server visibility", NOT_VISIBLE_WITHOUT_SUDO)
     if sandboxed:
         add("Service image check", "Not available on this server; nothing to do", "neutral")
     return items

@@ -70,6 +70,8 @@ SESSION_ACTIVITY = "session_activity"
 CARE_TIMERS = "care_timers"
 # What the owner's operations warehouse recorded. No arguments.
 OPS_RECORD = "ops_record"
+# Read-only status of the signed rollout on this Mac. No arguments.
+ROLLOUT_STATUS = "rollout_status"
 INCIDENT_ID = re.compile(r"inc-[0-9a-f]{12}")
 DOKPLOY_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 PLAN_ID = re.compile(r"act_[0-9a-f]{32}")
@@ -190,7 +192,7 @@ def main():
         return
     if tool not in TOOLS and tool not in DOKPLOY_LIVE and tool not in HISTORY and tool not in (
             N6C_CARE_EVENTS, INCIDENT_LIST, INCIDENT_GET, SITE_GET, RECEIPTS, SESSION_ACTIVITY, OPS_RECORD,
-            CARE_TIMERS, "console_open") and tool not in LIST_READS:
+            ROLLOUT_STATUS, CARE_TIMERS, "console_open") and tool not in LIST_READS:
         decision("deny", "unknown Siteworthy tool")
         return
     arguments = event.get("tool_input")

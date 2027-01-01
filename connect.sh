@@ -108,7 +108,8 @@ if [ "${1-}" = --client ]; then
         - history_sources
         - log_search
         - metric_history
-        - ops_record\n' "$launcher"
+        - ops_record
+        - rollout_status\n' "$launcher"
             ;;
         dsh)
             printf '%s\n' "- insert:

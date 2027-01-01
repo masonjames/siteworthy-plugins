@@ -32,6 +32,22 @@ The connection is read-only. Figaro can't sign in to a site, change one or appro
 
 What Figaro reads goes to the company behind your AI app, because that's who writes the answer. The [privacy policy](https://siteworthy.dev/privacy) has the details.
 
+## What it runs and what it sends
+
+The plugin is readable Python, shell and JavaScript, and it runs these on your computer:
+
+- **When a Claude Code or Antigravity session starts,** a short script prints where you left off. If you've connected a server, it also asks that server for its saved status over SSH, unless you've told Figaro to ask before reading.
+- **Before Claude uses a Siteworthy server tool,** another script checks the request. It lets the known read-only tools run without a prompt, asks you before reading logs or changing anything on a server, and refuses the rest.
+- **While your AI app is open,** up to three small local servers answer it: one for the free scan, one that reads your server, and one, in Claude Code only, for changes you ask for in the chat. If you've set up approvals, the one that reads your server also runs the console's buttons. Either way, no change is sent until you approve it with your own key.
+
+It talks to these places:
+
+- `scan.siteworthy.dev` gets the public name of a site you ask it to scan. If you ask for a report by email, a week of daily checks or to send us feedback, it gets that too, and you see a feedback report before it goes.
+- `account.siteworthy.dev` is only used if you sign in to a Club or Agency plan. It gets the sign-in you start yourself, and later the sign-in token that's kept on your computer, to renew it.
+- Your own server, over SSH, with a key made on your computer. The private half never leaves it.
+
+Setting up a server uses a command that downloads our installer. The plugin only shows you that command. You run it yourself, on your server, and it has a check-only option that changes nothing.
+
 ## More
 
 - [Pictures of every tab, and how to install](https://github.com/masonjames/siteworthy-plugins#readme)

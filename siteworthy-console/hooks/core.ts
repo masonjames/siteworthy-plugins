@@ -1898,9 +1898,10 @@ function sreDiagnosisOf(o: ServerOverview): unknown {
 const CHAIN = new Map([
   ['Recovery proof or maintenance reconciliation gates live changes', 'Prove that a backup can be restored before big changes'],
   ['Host storage or inode pressure threatening workloads and backups', 'The disk is filling up'],
-  ['Kernel OOM-kill driving container restarts', 'An app ran out of memory and restarted'],
-  ['Containers terminated with exit 137 (OOMKilled=false — not kernel OOM)', 'Containers were stopped by force'],
-  ['Container instability detected', 'A container keeps failing or restarting'],
+  ['Kernel OOM-kill driving container restarts', 'A process was killed for memory'],
+  ['Containers terminated with exit 137 (OOMKilled=false — not kernel OOM)', 'A container exited with code 137. The cause is unknown.'],
+  ['Docker recorded an OOM-kill in a container', 'A process was killed for memory'],
+  ['Container instability detected', 'A container needs attention'],
   ['Edge TLS, DNS, route drift, or edge advisory requires attention', 'A certificate, DNS record or route needs a look'],
   ['Potential site integrity compromise requires immediate containment review', 'A site may be compromised: check it now'],
   ['Proactive open-source care signals before user-facing outage', 'Early signs of trouble, before visitors notice'],
@@ -1908,7 +1909,7 @@ const CHAIN = new Map([
 // The server's headline is the first title with a count.
 const chainHeadline = (text: string) => {
   const counted = / \(\d+ correlated incident\(s\)\)$/.exec(text);
-  return (counted && CHAIN.get(text.slice(0, counted.index))) || text;
+  return CHAIN.get(counted ? text.slice(0, counted.index) : text) ?? text;
 };
 
 function sreDiagnosisParse(o: ServerOverview): SreDiagnosisParsed {
@@ -2363,14 +2364,21 @@ export function appBackupsNeed(c: Care): { value: string; tone: 'failed' | 'atte
 }
 // The restore tests on record. Without one, "0 passed" would read as every test failing. When the
 // server left apps out of its list, how many were tested is not known.
-export function restoreTestsOf(b: AppBackups): { passed: number; failed: number; tested: number | undefined } {
-  const tests = b.listed.flatMap(a => a.last_restore_test && a.state !== 'skipped' && !a.left_out_of_restore_tests ? [a.last_restore_test] : []);
-  return { passed: b.apps_with_passed_restore_test, failed: tests.filter(t => t.state === 'failed').length,
-    tested: b.listed_omitted || tests.length < b.apps_with_passed_restore_test ? undefined : tests.length };
+// The passes and the total come from the same apps: those that get a restore test. The server's own count of passes
+// also holds apps that are left out now, so it serves only where the list does not name every test.
+export interface RestoreTests { passed: number; failed: number; unproven: number; tested: number | undefined; total: number; leftOut: number }
+export function restoreTestsOf(b: AppBackups): RestoreTests {
+  const due = b.listed.filter(a => a.state !== 'skipped' && !a.left_out_of_restore_tests);
+  // As the server counts: a pass that is over 90 days old, or of unknown age, proves nothing now.
+  const proven = (of: readonly AppBackup[]) => of.filter(({ last_restore_test: t }) => t?.state === 'passed' && !t.older_than_90_days && !t.age_unknown).length;
+  const whole = !b.listed_omitted && proven(b.listed) >= b.apps_with_passed_restore_test;
+  const tested = due.filter(a => a.last_restore_test).length, failed = due.filter(a => a.last_restore_test?.state === 'failed').length;
+  return { passed: whole ? proven(due) : b.apps_with_passed_restore_test, failed, unproven: tested - failed - proven(due), tested: whole ? tested : undefined,
+    total: whole ? b.apps - (b.listed.length - due.length) : b.apps, leftOut: !whole ? 0 : b.listed.filter(a => a.state !== 'skipped' && a.left_out_of_restore_tests).length };
 }
 export function restoreTestsWord(b: AppBackups): string {
-  const { passed, tested } = restoreTestsOf(b);
-  return tested === 0 ? 'No results in this record' : `${passed} of ${b.apps} apps passed`;
+  const { passed, tested, total } = restoreTestsOf(b);
+  return tested === 0 ? 'No results in this record' : `${passed} of ${total} apps passed`;
 }
 export const appBackupsFigure = (b: AppBackups) => ({ figure: `${b.apps_with_fresh_backup} of ${b.apps}`, caption: 'apps have a fresh backup' });
 // Copy notes follow the existing nightly-run reason; keep the two facts separate.

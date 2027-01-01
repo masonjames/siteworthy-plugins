@@ -413,8 +413,9 @@ def chain(host=None):
     return 0
 
 
-def ask(name, host):
-    """The person's yes, typed in their own terminal, or False."""
+def ask(name, host, word=None):
+    """The person's yes, typed in their own terminal, or False. With word, they type that instead."""
+    word = word or f"yes {name}"
     try:
         fd = os.open(TTY, os.O_RDWR | os.O_NOCTTY)
     except OSError:
@@ -424,14 +425,14 @@ def ask(name, host):
         if not os.isatty(fd):
             raise Failed("run this command yourself, in your own terminal: a yes cannot come from anywhere else")
         terminal.write(f"Figaro asks to run `{name}` on {host} through the operator gate.\n"
-                       f"Type `yes {name}` and Return to approve. Anything else cancels.\n> ".encode())
+                       f"Type `{word}` and Return to approve. Anything else cancels.\n> ".encode())
         answer = b""
         while not answer.endswith(b"\n") and len(answer) < 256:
             chunk = terminal.read(1)
             if not chunk:
                 break
             answer += chunk
-    return answer.rstrip(b"\r\n") == f"yes {name}".encode()
+    return answer.rstrip(b"\r\n") == word.encode()
 
 
 def receipt(records, name, seq, host, signed=b"", drafter=None):

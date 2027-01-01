@@ -49,6 +49,7 @@ URI = "ui://siteworthy/console"
 MIME = "text/html;profile=mcp-app"
 OPEN = "console_open"
 FLEET = "fleet_overview"
+ROLLOUT = "rollout_status"
 FLEET_SCOPES = ("current", "all")
 OWNER_ONLY_NOTICE = "Owner-only local lens across connected read-only snapshots. Does not create tenant isolation."
 ICON = ("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%201024%201024%22%20"
@@ -164,7 +165,7 @@ CONNECTIONS_META = "siteworthy/connections"
 SCOPES_META = "siteworthy/scopes"
 RESERVED_META = (CONNECTION, SESSION, CONNECTIONS_META, SCOPES_META)
 KNOWN_TOOLS = frozenset(summary.CHECK_TOOLS) | {
-    OPEN, FLEET, "fleet_summary", "fleet_drift", "dokploy_live", "dokploy_live_service", "dokploy_live_logs",
+    OPEN, FLEET, ROLLOUT, "fleet_summary", "fleet_drift", "dokploy_live", "dokploy_live_service", "dokploy_live_logs",
     "history_sources", "log_search", "metric_history",
     "incident_list", "incident_get", "receipts", "site_list", "site_get", "care_timers", "session_activity", "ops_record", *ACTIONS}
 # Delays (seconds) before each retry when the reader exits 255 before sending any byte.
@@ -396,6 +397,8 @@ def alone(message, read_page=page, connection="none"):
     method, params = message["method"], message.get("params")
     params = params if isinstance(params, dict) else {}
     if method == "tools/call":
+        if params.get("name") == ROLLOUT:
+            return {"result": rollout_status_result(params)}
         return {"result": console_result(opened, params) if params.get("name") == OPEN and connection != "invalid" else not_read}
     reply = local(message, read_page)
     if reply is not None:
@@ -407,7 +410,10 @@ def alone(message, read_page=page, connection="none"):
                            "serverInfo": {"name": "siteworthy", "version": summary.plugin_version() or "unknown"},
                            "instructions": instructions}}
     if method == "tools/list":
-        return {"result": {"tools": [dict(TOOL, description=INVALID) if connection == "invalid" else console_tool()]}}
+        tools = [dict(TOOL, description=INVALID) if connection == "invalid" else console_tool()]
+        if rollout_available():
+            tools.append(rollout_status_module().TOOL)
+        return {"result": {"tools": tools}}
     if method == "ping":
         return {"result": {}}
     return {"error": {"code": -32601, "message": "Method not found"}}
@@ -448,6 +454,8 @@ def unreachable_tools(reason=UNREACHABLE):
         })
     tools.append(dict(FLEET_TOOL, description=reason))
     tools.append(console_tool())
+    if rollout_available():
+        tools.append(rollout_status_module().TOOL)
     return tools
 
 
@@ -502,6 +510,8 @@ def unreachable_reply(message, read_page=page, changed=False, failure="unknown")
             body = {"error": {"code": -32602, "message": "Invalid params"}}
         elif changed:
             body = {"result": changed_result()}
+        elif name == ROLLOUT:
+            body = {"result": rollout_status_result(params)}
         else:
             body = {"result": {"content": [{"type": "text", "text": reason}], "isError": True,
                            "structuredContent": {"connectionError": failure}}}
@@ -922,6 +932,41 @@ CURRENT_TOUR = (
 
 
 LOADED = []
+ROLLOUT_LOADED = []
+
+
+def rollout_status_module():
+    """claude/rollout_status.py, or None."""
+    try:
+        if not ROLLOUT_LOADED:
+            spec = importlib.util.spec_from_file_location(
+                "siteworthy_rollout_status", os.path.join(ROOT, "claude", "rollout_status.py")
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            ROLLOUT_LOADED.append(module)
+        return ROLLOUT_LOADED[0]
+    except Exception:
+        return None
+
+
+def rollout_available():
+    """True when this computer has a ~/.siteworthy-rollout folder."""
+    module = rollout_status_module()
+    return module is not None and module.available()
+
+
+def rollout_status_result(params):
+    """Answer rollout_status locally from ~/.siteworthy-rollout. Changes nothing."""
+    module = rollout_status_module()
+    if module is None:
+        return {
+            "content": [{"type": "text", "text": "Rollout status is unavailable in this plugin."}],
+            "structuredContent": {"status": "unknown", "read_only": True},
+            "isError": True,
+        }
+    arguments = params.get("arguments") if isinstance(params, dict) and "arguments" in params else None
+    return module.call(arguments)
 
 
 def actions():
@@ -1013,6 +1058,8 @@ def patched(method, message, notice=None, argv=()):
             additions.append(FLEET_TOOL)
         if not any(tool.get("name") == OPEN for tool in tools):
             additions.append(console_tool())
+        if rollout_available() and not any(tool.get("name") == ROLLOUT for tool in tools):
+            additions.append(rollout_status_module().TOOL)
         if argv and actions() is not None and actions().available(argv):
             additions.extend(actions().TOOLS)
         if additions:
@@ -2192,7 +2239,7 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                 if (isinstance(message, dict) and "id" in message
                         and message.get("method") == "tools/call"
                         and isinstance(message.get("params"), dict)
-                        and message["params"].get("name") in (FLEET, *ACTIONS)):
+                        and message["params"].get("name") in (FLEET, ROLLOUT, *ACTIONS)):
                     req_id = message["id"]
                     req_params = message["params"]
                     with state_lock:
@@ -2204,6 +2251,8 @@ def serve(argv, source, sink, read_page=page, patience=10, retry_backoff=RETRY_B
                         try:
                             if params["name"] == FLEET:
                                 reply = fleet_overview_result(params, pin=pin, stop_event=terminated)
+                            elif params["name"] == ROLLOUT:
+                                reply = {"result": rollout_status_result(params)}
                             else:
                                 reply = {"result": action_result(params, pin, client)}
                                 if pin is not None:  # The page takes a reply without its session as a changed connection.
